@@ -17,7 +17,21 @@ var runCmd = &cobra.Command{
 	Use:   "run [prompt...]",
 	Short: "Run a single non-interactive prompt",
 	Long: `Run a single prompt in non-interactive mode and exit.
-The prompt can be provided as arguments or piped from stdin.`,
+The prompt can be provided as arguments or piped from stdin.
+
+Use -h or --help to list all options and their descriptions:
+  crush run -h
+  crush run --help
+
+Options (also shown by -h/--help):
+  -q, --quiet         Hide the spinner during generation.
+  -v, --verbose       Show detailed logs.
+  --workflow          Workflow mode: the agent follows your instructions until
+                      the task is fully complete, with automatic continuation
+                      and configurable timeouts/retries (see config options).
+                      Use when your prompt describes a full multi-step task.
+  -m, --model         Model to use (e.g. 'model' or 'provider/model').
+  --small-model       Small model; defaults to the provider default if not set.`,
 	Example: `
 # Run a simple prompt
 crush run Explain the use of context in Go
@@ -28,11 +42,15 @@ curl https://charm.land | crush run "Summarize this website"
 # Read from a file
 crush run "What is this code doing?" <<< prrr.go
 
-# Run in quiet mode (hide the spinner)
-crush run --quiet "Generate a README for this project"
+# Workflow mode: run until the full task is done (with continuation and timeouts)
+crush run --workflow "Complete the steps in docs/workflow/agentic-code-assurance/1-code-cognition/Workflow.md"
 
-# Run in verbose mode
+# Quiet (hide spinner) or verbose (show logs)
+crush run --quiet "Generate a README for this project"
 crush run --verbose "Generate a README for this project"
+
+# Use a specific model
+crush run -m gpt-4o "Review the main function"
   `,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		quiet, _ := cmd.Flags().GetBool("quiet")

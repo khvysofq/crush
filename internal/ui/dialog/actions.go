@@ -50,7 +50,8 @@ type (
 	ActionToggleThinking    struct{}
 	ActionTogglePills       struct{}
 	ActionExternalEditor    struct{}
-	ActionToggleYoloMode    struct{}
+	ActionToggleYoloMode       struct{}
+	ActionToggleWorkflowMode   struct{}
 	// ActionInitializeProject is a message to initialize a project.
 	ActionInitializeProject struct{}
 	ActionSummarize         struct {
