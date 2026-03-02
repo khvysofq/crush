@@ -43,10 +43,15 @@ import (
 	"github.com/qjebbs/go-jsons"
 )
 
+// RunOptions configures a single run (e.g. workflow mode). Nil means default (coder, no workflow).
+type RunOptions struct {
+	WorkflowMode bool
+}
+
 type Coordinator interface {
 	// INFO: (kujtim) this is not used yet we will use this when we have multiple agents
 	// SetMainAgent(string)
-	Run(ctx context.Context, sessionID, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error)
+	Run(ctx context.Context, sessionID, prompt string, opts *RunOptions, attachments ...message.Attachment) (*fantasy.AgentResult, error)
 	Cancel(sessionID string)
 	CancelAll()
 	IsSessionBusy(sessionID string) bool
@@ -68,8 +73,9 @@ type coordinator struct {
 	filetracker filetracker.Service
 	lspManager  *lsp.Manager
 
-	currentAgent SessionAgent
-	agents       map[string]SessionAgent
+	currentAgent   SessionAgent
+	workflowAgent  SessionAgent
+	agents         map[string]SessionAgent
 
 	readyWg errgroup.Group
 }
@@ -101,22 +107,34 @@ func NewCoordinator(
 	}
 
 	// TODO: make this dynamic when we support multiple agents
-	prompt, err := coderPrompt(prompt.WithWorkingDir(c.cfg.WorkingDir()))
+	coderP, err := coderPrompt(prompt.WithWorkingDir(c.cfg.WorkingDir()))
 	if err != nil {
 		return nil, err
 	}
 
-	agent, err := c.buildAgent(ctx, prompt, agentCfg, false)
+	agent, err := c.buildAgent(ctx, coderP, agentCfg, false)
 	if err != nil {
 		return nil, err
 	}
 	c.currentAgent = agent
 	c.agents[config.AgentCoder] = agent
+
+	workflowP, err := workflowPrompt(prompt.WithWorkingDir(c.cfg.WorkingDir()))
+	if err != nil {
+		return nil, err
+	}
+	workflowAgent, err := c.buildAgent(ctx, workflowP, agentCfg, false)
+	if err != nil {
+		return nil, err
+	}
+	c.workflowAgent = workflowAgent
+	c.agents["workflow"] = workflowAgent
+
 	return c, nil
 }
 
 // Run implements Coordinator.
-func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
+func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, opts *RunOptions, attachments ...message.Attachment) (*fantasy.AgentResult, error) {
 	if err := c.readyWg.Wait(); err != nil {
 		return nil, err
 	}
@@ -126,7 +144,12 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 		return nil, fmt.Errorf("failed to update models: %w", err)
 	}
 
-	model := c.currentAgent.Model()
+	useWorkflow := opts != nil && opts.WorkflowMode
+	agent := c.currentAgent
+	if useWorkflow && c.workflowAgent != nil {
+		agent = c.workflowAgent
+	}
+	model := agent.Model()
 	maxTokens := model.CatwalkCfg.DefaultMaxTokens
 	if model.ModelCfg.MaxTokens != 0 {
 		maxTokens = model.ModelCfg.MaxTokens
@@ -157,19 +180,24 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 		}
 	}
 
+	call := SessionAgentCall{
+		SessionID:        sessionID,
+		Prompt:           prompt,
+		Attachments:      attachments,
+		MaxOutputTokens:  maxTokens,
+		ProviderOptions:  mergedOptions,
+		Temperature:      temp,
+		TopP:             topP,
+		TopK:             topK,
+		FrequencyPenalty: freqPenalty,
+		PresencePenalty:  presPenalty,
+	}
+	if useWorkflow {
+		call.WorkflowMode = true
+		call.WorkflowContinuationCount = 0
+	}
 	run := func() (*fantasy.AgentResult, error) {
-		return c.currentAgent.Run(ctx, SessionAgentCall{
-			SessionID:        sessionID,
-			Prompt:           prompt,
-			Attachments:      attachments,
-			MaxOutputTokens:  maxTokens,
-			ProviderOptions:  mergedOptions,
-			Temperature:      temp,
-			TopP:             topP,
-			TopK:             topK,
-			FrequencyPenalty: freqPenalty,
-			PresencePenalty:  presPenalty,
-		})
+		return agent.Run(ctx, call)
 	}
 	result, originalErr := run()
 
@@ -364,17 +392,19 @@ func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, age
 	}
 
 	largeProviderCfg, _ := c.cfg.Providers.Get(large.ModelCfg.Provider)
+	disableAutoSummarize := c.cfg.Options != nil && c.cfg.Options.DisableAutoSummarize
 	result := NewSessionAgent(SessionAgentOptions{
-		large,
-		small,
-		largeProviderCfg.SystemPromptPrefix,
-		"",
-		isSubAgent,
-		c.cfg.Options.DisableAutoSummarize,
-		c.permissions.SkipRequests(),
-		c.sessions,
-		c.messages,
-		nil,
+		LargeModel:           large,
+		SmallModel:           small,
+		SystemPromptPrefix:   largeProviderCfg.SystemPromptPrefix,
+		SystemPrompt:         "",
+		IsSubAgent:           isSubAgent,
+		DisableAutoSummarize: disableAutoSummarize,
+		IsYolo:               c.permissions.SkipRequests(),
+		Sessions:             c.sessions,
+		Messages:             c.messages,
+		Tools:                nil,
+		Config:               c.cfg,
 	})
 
 	c.readyWg.Go(func() error {
@@ -484,10 +514,19 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent) ([]fan
 			slog.Debug("MCP not allowed", "tool", tool.Name(), "agent", agent.Name)
 		}
 	}
-	slices.SortFunc(filteredTools, func(a, b fantasy.AgentTool) int {
+	toolTimeout := c.cfg.GetToolTimeout()
+	wrapped := make([]fantasy.AgentTool, 0, len(filteredTools))
+	for _, tool := range filteredTools {
+		if _, isMCP := tool.(*tools.Tool); isMCP {
+			wrapped = append(wrapped, tool)
+		} else {
+			wrapped = append(wrapped, tools.WrapWithTimeout(tool, toolTimeout))
+		}
+	}
+	slices.SortFunc(wrapped, func(a, b fantasy.AgentTool) int {
 		return strings.Compare(a.Info().Name, b.Info().Name)
 	})
-	return filteredTools, nil
+	return wrapped, nil
 }
 
 // TODO: when we support multiple agents we need to change this so that we pass in the agent specific model config

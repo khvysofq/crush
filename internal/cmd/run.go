@@ -37,6 +37,7 @@ crush run --verbose "Generate a README for this project"
 	RunE: func(cmd *cobra.Command, args []string) error {
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		verbose, _ := cmd.Flags().GetBool("verbose")
+		workflow, _ := cmd.Flags().GetBool("workflow")
 		largeModel, _ := cmd.Flags().GetString("model")
 		smallModel, _ := cmd.Flags().GetString("small-model")
 
@@ -70,10 +71,17 @@ crush run --verbose "Generate a README for this project"
 			return fmt.Errorf("no prompt provided")
 		}
 
+		runCtx := ctx
+		if t := app.Config().GetRunTimeout(); t > 0 {
+			var runCancel context.CancelFunc
+			runCtx, runCancel = context.WithTimeout(ctx, t)
+			defer runCancel()
+		}
+
 		event.SetNonInteractive(true)
 		event.AppInitialized()
 
-		return app.RunNonInteractive(ctx, os.Stdout, prompt, largeModel, smallModel, quiet || verbose)
+		return app.RunNonInteractive(runCtx, os.Stdout, prompt, largeModel, smallModel, workflow, quiet || verbose)
 	},
 	PostRun: func(cmd *cobra.Command, args []string) {
 		event.AppExited()
@@ -83,6 +91,7 @@ crush run --verbose "Generate a README for this project"
 func init() {
 	runCmd.Flags().BoolP("quiet", "q", false, "Hide spinner")
 	runCmd.Flags().BoolP("verbose", "v", false, "Show logs")
+	runCmd.Flags().Bool("workflow", false, "Run in workflow mode: follow user instructions to completion with continuation and timeouts")
 	runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers")
 	runCmd.Flags().String("small-model", "", "Small model to use. If not provided, uses the default small model for the provider")
 }

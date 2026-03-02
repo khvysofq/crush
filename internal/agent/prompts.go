@@ -14,6 +14,9 @@ var coderPromptTmpl []byte
 //go:embed templates/task.md.tpl
 var taskPromptTmpl []byte
 
+//go:embed templates/workflow.md.tpl
+var workflowPromptTmpl []byte
+
 //go:embed templates/initialize.md.tpl
 var initializePromptTmpl []byte
 
@@ -31,6 +34,14 @@ func taskPrompt(opts ...prompt.Option) (*prompt.Prompt, error) {
 		return nil, err
 	}
 	return systemPrompt, nil
+}
+
+func workflowPrompt(opts ...prompt.Option) (*prompt.Prompt, error) {
+	p, err := prompt.NewPrompt("workflow", string(workflowPromptTmpl), opts...)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func InitializePrompt(cfg config.Config) (string, error) {

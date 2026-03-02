@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"charm.land/fantasy"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
@@ -110,8 +112,18 @@ func (m *Tool) Run(ctx context.Context, params fantasy.ToolCall) (fantasy.ToolRe
 		return fantasy.ToolResponse{}, permission.ErrorPermissionDenied
 	}
 
-	result, err := mcp.RunTool(ctx, m.cfg, m.mcpName, m.tool.Name, params.Input)
+	timeout := 2 * time.Minute
+	if m.cfg != nil {
+		timeout = m.cfg.GetMCPToolTimeout()
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := mcp.RunTool(requestCtx, m.cfg, m.mcpName, m.tool.Name, params.Input)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			msg := fmt.Sprintf("Tool %s timed out after %s. The operation may or may not have completed; consider verifying state before retrying.", m.Info().Name, timeout)
+			return fantasy.NewTextResponse(msg), nil
+		}
 		return fantasy.NewTextErrorResponse(err.Error()), nil
 	}
 

@@ -153,7 +153,11 @@ func testSessionAgent(env fakeEnv, large, small fantasy.LanguageModel, systemPro
 			DefaultMaxTokens: 10000,
 		},
 	}
-	agent := NewSessionAgent(SessionAgentOptions{largeModel, smallModel, "", systemPrompt, false, false, true, env.sessions, env.messages, tools})
+	agent := NewSessionAgent(SessionAgentOptions{
+		LargeModel: largeModel, SmallModel: smallModel, SystemPromptPrefix: "", SystemPrompt: systemPrompt,
+		IsSubAgent: false, DisableAutoSummarize: false, IsYolo: true,
+		Sessions: env.sessions, Messages: env.messages, Tools: tools, Config: nil,
+	})
 	return agent
 }
 

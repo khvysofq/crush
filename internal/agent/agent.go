@@ -72,6 +72,10 @@ type SessionAgentCall struct {
 	TopK             *int64
 	FrequencyPenalty *float64
 	PresencePenalty  *float64
+
+	// Workflow mode: follow user instructions to completion with optional continuation.
+	WorkflowMode             bool
+	WorkflowContinuationCount int
 }
 
 type SessionAgent interface {
@@ -108,6 +112,7 @@ type sessionAgent struct {
 	messages             message.Service
 	disableAutoSummarize bool
 	isYolo               bool
+	cfg                  *config.Config
 
 	messageQueue   *csync.Map[string, []SessionAgentCall]
 	activeRequests *csync.Map[string, context.CancelFunc]
@@ -124,6 +129,7 @@ type SessionAgentOptions struct {
 	Sessions             session.Service
 	Messages             message.Service
 	Tools                []fantasy.AgentTool
+	Config               *config.Config
 }
 
 func NewSessionAgent(
@@ -140,6 +146,7 @@ func NewSessionAgent(
 		disableAutoSummarize: opts.DisableAutoSummarize,
 		tools:                csync.NewSliceFrom(opts.Tools),
 		isYolo:               opts.IsYolo,
+		cfg:                  opts.Config,
 		messageQueue:         csync.NewMap[string, []SessionAgentCall](),
 		activeRequests:       csync.NewMap[string, context.CancelFunc](),
 	}
@@ -237,9 +244,19 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	startTime := time.Now()
 	a.eventPromptSent(call.SessionID)
 
+	streamTimeout := 10 * time.Minute
+	retryCount := 2
+	if a.cfg != nil {
+		streamTimeout = a.cfg.GetLLMStreamTimeout()
+		retryCount = a.cfg.GetLLMRetryCount()
+	}
+
 	var currentAssistant *message.Message
 	var shouldSummarize bool
-	result, err := agent.Stream(genCtx, fantasy.AgentStreamCall{
+	var result *fantasy.AgentResult
+	for attempt := 0; attempt <= retryCount; attempt++ {
+		streamCtx, streamCancel := context.WithTimeout(genCtx, streamTimeout)
+		result, err = agent.Stream(streamCtx, fantasy.AgentStreamCall{
 		Prompt:           message.PromptWithTextAttachments(call.Prompt, call.Attachments),
 		Files:            files,
 		Messages:         history,
@@ -425,6 +442,21 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 			},
 		},
 	})
+		streamCancel()
+		if err == nil {
+			break
+		}
+		if errors.Is(err, context.Canceled) {
+			break
+		}
+		if currentAssistant != nil && errors.Is(err, context.DeadlineExceeded) && attempt < retryCount {
+			_ = a.messages.Delete(ctx, currentAssistant.ID)
+			currentAssistant = nil
+			slog.Debug("LLM stream timed out, retrying", "attempt", attempt+1, "max_attempts", retryCount+1)
+			continue
+		}
+		break
+	}
 
 	a.eventPromptResponded(call.SessionID, time.Since(startTime).Truncate(time.Second))
 
@@ -528,6 +560,25 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 			return nil, updateErr
 		}
 		return nil, err
+	}
+
+	// Workflow mode: optionally re-queue a continuation so the model continues until done.
+	if call.WorkflowMode && currentAssistant != nil && currentAssistant.FinishReason() == message.FinishReasonEndTurn {
+		maxCont := 3
+		if a.cfg != nil {
+			maxCont = a.cfg.GetWorkflowMaxContinuations()
+		}
+		if call.WorkflowContinuationCount < maxCont {
+			continuationCall := call
+			continuationCall.Prompt = "If the task described above is not yet fully complete, continue now. Do not repeat completed work."
+			continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
+			existing, _ := a.messageQueue.Get(call.SessionID)
+			if existing == nil {
+				existing = []SessionAgentCall{}
+			}
+			existing = append(existing, continuationCall)
+			a.messageQueue.Set(call.SessionID, existing)
+		}
 	}
 
 	if shouldSummarize {
