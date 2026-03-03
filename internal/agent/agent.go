@@ -12,6 +12,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
@@ -45,6 +47,9 @@ import (
 
 const (
 	defaultSessionName = "Untitled Session"
+
+	// reserveTokensForResponse is kept when estimating if history fits the context window.
+	reserveTokensForResponse = 8192
 
 	// Constants for auto-summarization thresholds
 	largeContextWindowThreshold = 200_000
@@ -224,10 +229,47 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	}
 	defer wg.Wait()
 
-	// Add the user message to the session.
-	_, err = a.createUserMessage(ctx, call)
-	if err != nil {
-		return nil, err
+	history, files := a.preparePrompt(msgs, call.Attachments...)
+	promptForEstimate := message.PromptWithTextAttachments(call.Prompt, call.Attachments)
+	var filesSize int
+	for _, f := range files {
+		filesSize += len(f.Data)
+	}
+	safeLimit := int64(largeModel.CatwalkCfg.ContextWindow) - reserveTokensForResponse
+	if len(msgs) > 0 {
+		estimated := estimateHistoryTokens(history, promptForEstimate, systemPrompt, filesSize)
+		if estimated > safeLimit {
+			if summarizeErr := a.Summarize(ctx, call.SessionID, call.ProviderOptions); summarizeErr != nil {
+				return nil, summarizeErr
+			}
+			currentSession, err = a.sessions.Get(ctx, call.SessionID)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get session after summarize: %w", err)
+			}
+			msgs, err = a.getSessionMessages(ctx, currentSession)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get session messages after summarize: %w", err)
+			}
+			_, err = a.createUserMessage(ctx, call)
+			if err != nil {
+				return nil, err
+			}
+			msgs, err = a.getSessionMessages(ctx, currentSession)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get session messages: %w", err)
+			}
+			history, files = a.preparePrompt(msgs, call.Attachments...)
+		} else {
+			_, err = a.createUserMessage(ctx, call)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		_, err = a.createUserMessage(ctx, call)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Add the session to the context.
@@ -238,8 +280,6 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 
 	defer cancel()
 	defer a.activeRequests.Del(call.SessionID)
-
-	history, files := a.preparePrompt(msgs, call.Attachments...)
 
 	startTime := time.Now()
 	a.eventPromptSent(call.SessionID)
@@ -795,6 +835,21 @@ If not, please feel free to ignore. Again do not mention this message to the use
 	}
 
 	return history, files
+}
+
+// estimateInputTokens approximates token count from character data (~4 chars per token).
+func estimateInputTokens(text string) int64 {
+	return int64(utf8.RuneCountInString(text) / 4)
+}
+
+// estimateHistoryTokens estimates total input tokens for history + prompt + system + files.
+func estimateHistoryTokens(history []fantasy.Message, prompt, systemPrompt string, filesSize int) int64 {
+	historyJSON, err := json.Marshal(history)
+	if err != nil {
+		return 0
+	}
+	totalChars := len(historyJSON) + utf8.RuneCountInString(prompt) + utf8.RuneCountInString(systemPrompt) + filesSize
+	return int64(totalChars / 4)
 }
 
 func (a *sessionAgent) getSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error) {

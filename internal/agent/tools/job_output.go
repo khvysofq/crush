@@ -45,6 +45,8 @@ func NewJobOutputTool() fantasy.AgentTool {
 			}
 
 			stdout, stderr, done, err := bgShell.GetOutput()
+			stdout = truncateOutput(stdout)
+			stderr = truncateOutput(stderr)
 
 			var outputParts []string
 			if stdout != "" {

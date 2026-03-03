@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
@@ -37,6 +38,10 @@ const (
 	// Should never happen
 	FinishReasonUnknown FinishReason = "unknown"
 )
+
+// maxToolResultContentRunes caps tool result text length when building AI messages
+// to avoid overflowing the model context window (aligned with BASH ~30k chars).
+const maxToolResultContentRunes = 30_000
 
 type ContentPart interface {
 	isPart()
@@ -460,6 +465,21 @@ func PromptWithTextAttachments(prompt string, attachments []Attachment) string {
 	return sb.String()
 }
 
+// truncateToolResultContent keeps first and last half of s by runes to stay within
+// maxRunes, with a middle truncation notice (same style as BASH truncateOutput).
+func truncateToolResultContent(s string, maxRunes int) string {
+	n := utf8.RuneCountInString(s)
+	if n <= maxRunes {
+		return s
+	}
+	half := maxRunes / 2
+	runes := []rune(s)
+	start := string(runes[:half])
+	end := string(runes[n-half:])
+	truncatedCount := n - maxRunes
+	return fmt.Sprintf("%s\n\n... [%d runes truncated] ...\n\n%s", start, truncatedCount, end)
+}
+
 func (m *Message) ToAIMessage() []fantasy.Message {
 	var messages []fantasy.Message
 	switch m.Role {
@@ -536,10 +556,11 @@ func (m *Message) ToAIMessage() []fantasy.Message {
 	case Tool:
 		var parts []fantasy.MessagePart
 		for _, result := range m.ToolResults() {
+			text := truncateToolResultContent(result.Content, maxToolResultContentRunes)
 			var content fantasy.ToolResultOutputContent
 			if result.IsError {
 				content = fantasy.ToolResultOutputContentError{
-					Error: errors.New(result.Content),
+					Error: errors.New(text),
 				}
 			} else if result.Data != "" {
 				content = fantasy.ToolResultOutputContentMedia{
@@ -548,7 +569,7 @@ func (m *Message) ToAIMessage() []fantasy.Message {
 				}
 			} else {
 				content = fantasy.ToolResultOutputContentText{
-					Text: result.Content,
+					Text: text,
 				}
 			}
 			parts = append(parts, fantasy.ToolResultPart{
