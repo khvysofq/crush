@@ -284,10 +284,8 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	startTime := time.Now()
 	a.eventPromptSent(call.SessionID)
 
-	streamTimeout := 16 * time.Minute
 	retryCount := 3
 	if a.cfg != nil {
-		streamTimeout = a.cfg.GetLLMStreamTimeout()
 		retryCount = a.cfg.GetLLMRetryCount()
 	}
 
@@ -295,8 +293,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	var shouldSummarize bool
 	var result *fantasy.AgentResult
 	for attempt := 0; attempt <= retryCount; attempt++ {
-		streamCtx, streamCancel := context.WithTimeout(genCtx, streamTimeout)
-		result, err = agent.Stream(streamCtx, fantasy.AgentStreamCall{
+		// No overall stream timeout: the full model+tool loop runs until completion
+		// or user cancel. Per-LLM-call timeout would require fantasy support.
+		result, err = agent.Stream(genCtx, fantasy.AgentStreamCall{
 			Prompt:           message.PromptWithTextAttachments(call.Prompt, call.Attachments),
 			Files:            files,
 			Messages:         history,
@@ -482,7 +481,6 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 				},
 			},
 		})
-		streamCancel()
 		if err == nil {
 			break
 		}

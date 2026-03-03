@@ -265,8 +265,8 @@ type Options struct {
 	// Run/agent timeouts and retries (defaults applied when nil or zero).
 	LLMStreamTimeout          *time.Duration `json:"llm_stream_timeout,omitempty" jsonschema:"description=Max time for one LLM stream call,default=10m"`
 	LLMRetryCount             *int          `json:"llm_retry_count,omitempty" jsonschema:"description=Max retries after LLM timeout or failure,default=2"`
-	MCPToolTimeout            *time.Duration `json:"mcp_tool_timeout,omitempty" jsonschema:"description=Per MCP tool call timeout,default=2m"`
-	ToolTimeout               *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=5m"`
+	MCPToolTimeout            *time.Duration `json:"mcp_tool_timeout,omitempty" jsonschema:"description=Per MCP tool call timeout,default=10m"`
+	ToolTimeout               *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
 	RunTimeout                *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
 	WorkflowMaxContinuations  *int          `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=3"`
 }
@@ -449,20 +449,20 @@ func (c *Config) GetLLMRetryCount() int {
 	return 2
 }
 
-// GetMCPToolTimeout returns the per MCP tool call timeout (default 2m).
+// GetMCPToolTimeout returns the per MCP tool call timeout (default 10m).
 func (c *Config) GetMCPToolTimeout() time.Duration {
 	if c != nil && c.Options != nil && c.Options.MCPToolTimeout != nil && *c.Options.MCPToolTimeout > 0 {
 		return *c.Options.MCPToolTimeout
 	}
-	return 2 * time.Minute
+	return 10 * time.Minute
 }
 
-// GetToolTimeout returns the per built-in tool call timeout (default 5m).
+// GetToolTimeout returns the per built-in tool call timeout (default 10m).
 func (c *Config) GetToolTimeout() time.Duration {
 	if c != nil && c.Options != nil && c.Options.ToolTimeout != nil && *c.Options.ToolTimeout > 0 {
 		return *c.Options.ToolTimeout
 	}
-	return 5 * time.Minute
+	return 10 * time.Minute
 }
 
 // GetRunTimeout returns the overall run deadline; 0 means disabled (default 0).

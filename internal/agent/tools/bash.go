@@ -47,8 +47,11 @@ const (
 	BashToolName = "bash"
 
 	AutoBackgroundThreshold = 1 * time.Minute // Commands taking longer automatically become background jobs
-	MaxOutputLength         = 30000
-	BashNoOutput            = "no output"
+	// ToolReportTimeout is how long to wait before returning partial output to the
+	// model without killing the command; the shell keeps running for job_output/job_kill.
+	ToolReportTimeout = 10 * time.Minute
+	MaxOutputLength   = 30000
+	BashNoOutput      = "no output"
 )
 
 //go:embed bash.tpl
@@ -312,10 +315,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("Error starting shell: %v", err)), nil
 			}
 
-			// Wait for either completion, auto-background threshold, or context cancellation
+			// Wait for completion, tool report timeout (10 min), or context cancellation.
+			// On report timeout we return partial output without killing the shell.
 			ticker := time.NewTicker(100 * time.Millisecond)
 			defer ticker.Stop()
-			timeout := time.After(AutoBackgroundThreshold)
+			reportTimeout := time.After(ToolReportTimeout)
 
 			var stdout, stderr string
 			var done bool
@@ -329,21 +333,18 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 					if done {
 						break waitLoop
 					}
-				case <-timeout:
+				case <-reportTimeout:
+					// Report back partial output without killing the command.
 					stdout, stderr, done, execErr = bgShell.GetOutput()
 					break waitLoop
 				case <-ctx.Done():
-					// Incoming context was cancelled before we moved to background
-					// Kill the shell and return error
 					bgManager.Kill(bgShell.ID)
 					return fantasy.ToolResponse{}, ctx.Err()
 				}
 			}
 
 			if done {
-				// Command completed within threshold - return synchronously
-				// Remove from background manager since we're returning directly
-				// Don't call Kill() as it cancels the context and corrupts the exit code
+				// Command completed - return synchronously.
 				bgManager.Remove(bgShell.ID)
 
 				interrupted := shell.IsInterrupt(execErr)
@@ -381,7 +382,26 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				return fantasy.WithResponseMetadata(fantasy.NewTextResponse(stdout), metadata), nil
 			}
 
-			// Still running - keep as background job
+			// Command still running after ToolReportTimeout: return partial output and
+			// leave the shell in the background manager (do not Remove or Kill).
+			stdout = truncateOutput(stdout)
+			stderr = truncateOutput(stderr)
+			var partial strings.Builder
+			partial.WriteString("Command still running after 10 minutes. Partial output (truncated) below. Shell ID: ")
+			partial.WriteString(bgShell.ID)
+			partial.WriteString(". Use job_output to fetch more output or job_kill to terminate.\n\n")
+			if stdout != "" {
+				partial.WriteString(stdout)
+			}
+			if stderr != "" {
+				if partial.Len() > 0 {
+					partial.WriteString("\n")
+				}
+				partial.WriteString(stderr)
+			}
+			if stdout == "" && stderr == "" {
+				partial.WriteString("(no output yet)")
+			}
 			metadata := BashResponseMetadata{
 				StartTime:        startTime.UnixMilli(),
 				EndTime:          time.Now().UnixMilli(),
@@ -390,8 +410,7 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				Background:       true,
 				ShellID:          bgShell.ID,
 			}
-			response := fmt.Sprintf("Command is taking longer than expected and has been moved to background.\n\nBackground shell ID: %s\n\nUse job_output tool to view output or job_kill to terminate.", bgShell.ID)
-			return fantasy.WithResponseMetadata(fantasy.NewTextResponse(response), metadata), nil
+			return fantasy.WithResponseMetadata(fantasy.NewTextResponse(partial.String()), metadata), nil
 		})
 }
 

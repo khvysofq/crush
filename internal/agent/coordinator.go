@@ -514,14 +514,13 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent) ([]fan
 			slog.Debug("MCP not allowed", "tool", tool.Name(), "agent", agent.Name)
 		}
 	}
-	toolTimeout := c.cfg.GetToolTimeout()
 	wrapped := make([]fantasy.AgentTool, 0, len(filteredTools))
 	for _, tool := range filteredTools {
+		timeout := c.cfg.GetToolTimeout()
 		if _, isMCP := tool.(*tools.Tool); isMCP {
-			wrapped = append(wrapped, tool)
-		} else {
-			wrapped = append(wrapped, tools.WrapWithTimeout(tool, toolTimeout))
+			timeout = c.cfg.GetMCPToolTimeout()
 		}
+		wrapped = append(wrapped, tools.WrapWithTimeout(tool, timeout))
 	}
 	slices.SortFunc(wrapped, func(a, b fantasy.AgentTool) int {
 		return strings.Compare(a.Info().Name, b.Info().Name)
