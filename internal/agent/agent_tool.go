@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"charm.land/fantasy"
 
@@ -71,11 +72,12 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 			if !ok {
 				return fantasy.ToolResponse{}, errors.New("model provider not configured")
 			}
+			provOpts := getProviderOptions(model, providerCfg)
 			result, err := agent.Run(ctx, SessionAgentCall{
 				SessionID:        session.ID,
 				Prompt:           params.Prompt,
 				MaxOutputTokens:  maxTokens,
-				ProviderOptions:  getProviderOptions(model, providerCfg),
+				ProviderOptions:  provOpts,
 				Temperature:      model.ModelCfg.Temperature,
 				TopP:             model.ModelCfg.TopP,
 				TopK:             model.ModelCfg.TopK,
@@ -83,7 +85,27 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				PresencePenalty:  model.ModelCfg.PresencePenalty,
 			})
 			if err != nil {
-				return fantasy.NewTextErrorResponse("error generating response"), nil
+				slog.Warn("Agent tool failed", "error", err, "session", session.ID)
+
+				if isContextOverflowError(err) {
+					if sumErr := agent.Summarize(ctx, session.ID, provOpts); sumErr == nil {
+						result, err = agent.Run(ctx, SessionAgentCall{
+							SessionID:        session.ID,
+							Prompt:           "The previous session was interrupted because the context got too long. Continue and complete the original task based on the summary above.",
+							MaxOutputTokens:  maxTokens,
+							ProviderOptions:  provOpts,
+							Temperature:      model.ModelCfg.Temperature,
+							TopP:             model.ModelCfg.TopP,
+							TopK:             model.ModelCfg.TopK,
+							FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
+							PresencePenalty:  model.ModelCfg.PresencePenalty,
+						})
+					}
+				}
+
+				if err != nil {
+					return fantasy.NewTextErrorResponse("error generating response"), nil
+				}
 			}
 			updatedSession, err := c.sessions.Get(ctx, session.ID)
 			if err != nil {

@@ -57,6 +57,7 @@ const (
 	largeContextWindowThreshold = 200_000
 	largeContextWindowBuffer    = 20_000
 	smallContextWindowRatio     = 0.2
+	subAgentContextWindowRatio  = 0.4
 )
 
 //go:embed templates/title.md
@@ -467,7 +468,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 					tokens := currentSession.CompletionTokens + currentSession.PromptTokens
 					remaining := cw - tokens
 					var threshold int64
-					if cw > largeContextWindowThreshold {
+					if a.isSubAgent {
+						threshold = int64(float64(cw) * subAgentContextWindowRatio)
+					} else if cw > largeContextWindowThreshold {
 						threshold = largeContextWindowBuffer
 					} else {
 						threshold = int64(float64(cw) * smallContextWindowRatio)
@@ -488,6 +491,22 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		}
 		if errors.Is(err, context.Canceled) {
 			break
+		}
+		if isContextOverflowError(err) && !a.disableAutoSummarize {
+			slog.Warn("Context overflow detected, summarizing and retrying",
+				"session", call.SessionID,
+				"attempt", attempt+1,
+			)
+			if sumErr := a.Summarize(ctx, call.SessionID, call.ProviderOptions); sumErr == nil {
+				currentSession, _ = a.sessions.Get(ctx, call.SessionID)
+				msgs, _ = a.getSessionMessages(ctx, currentSession)
+				history, files = a.preparePrompt(msgs, call.Attachments...)
+				if currentAssistant != nil {
+					_ = a.messages.Delete(ctx, currentAssistant.ID)
+					currentAssistant = nil
+				}
+				continue
+			}
 		}
 		if currentAssistant != nil && attempt < retryCount && isRetryableStreamError(err) {
 			slog.Warn("LLM stream failed, retrying",
@@ -888,6 +907,22 @@ func isRetryableStreamError(err error) bool {
 	}
 
 	return false
+}
+
+// isContextOverflowError returns true if the error is a provider 400
+// indicating the request exceeded the model's context window.
+func isContextOverflowError(err error) bool {
+	var providerErr *fantasy.ProviderError
+	if !errors.As(err, &providerErr) || providerErr.StatusCode != 400 {
+		return false
+	}
+	msg := strings.ToLower(providerErr.Message)
+	return strings.Contains(msg, "context") ||
+		strings.Contains(msg, "token") ||
+		strings.Contains(msg, "too long") ||
+		strings.Contains(msg, "maximum") ||
+		strings.Contains(msg, "exceeded") ||
+		strings.Contains(msg, "too many")
 }
 
 func (a *sessionAgent) getSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error) {

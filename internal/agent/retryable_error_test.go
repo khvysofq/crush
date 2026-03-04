@@ -131,3 +131,72 @@ func TestIsRetryableStreamError(t *testing.T) {
 		})
 	}
 }
+
+func TestIsContextOverflowError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "generic error",
+			err:  errors.New("something went wrong"),
+			want: false,
+		},
+		{
+			name: "provider 400 without overflow keywords",
+			err:  &fantasy.ProviderError{StatusCode: 400, Message: "bad request"},
+			want: false,
+		},
+		{
+			name: "provider 500 with overflow keywords",
+			err:  &fantasy.ProviderError{StatusCode: 500, Message: "context length exceeded"},
+			want: false,
+		},
+		{
+			name: "provider 429 with overflow keywords",
+			err:  &fantasy.ProviderError{StatusCode: 429, Message: "too many tokens"},
+			want: false,
+		},
+		{
+			name: "anthropic prompt too long",
+			err:  &fantasy.ProviderError{StatusCode: 400, Message: "prompt is too long"},
+			want: true,
+		},
+		{
+			name: "openai maximum context length exceeded",
+			err:  &fantasy.ProviderError{StatusCode: 400, Message: "maximum context length exceeded"},
+			want: true,
+		},
+		{
+			name: "token limit exceeded",
+			err:  &fantasy.ProviderError{StatusCode: 400, Message: "token limit exceeded for this model"},
+			want: true,
+		},
+		{
+			name: "too many tokens",
+			err:  &fantasy.ProviderError{StatusCode: 400, Message: "too many input tokens"},
+			want: true,
+		},
+		{
+			name: "wrapped overflow error",
+			err:  fmt.Errorf("call failed: %w", &fantasy.ProviderError{StatusCode: 400, Message: "maximum context length exceeded"}),
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := isContextOverflowError(tt.err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
