@@ -263,12 +263,12 @@ type Options struct {
 	Progress                  *bool        `json:"progress,omitempty" jsonschema:"description=Show indeterminate progress updates during long operations,default=true"`
 
 	// Run/agent timeouts and retries (defaults applied when nil or zero).
-	LLMStreamTimeout          *time.Duration `json:"llm_stream_timeout,omitempty" jsonschema:"description=Max time for one LLM stream call,default=10m"`
-	LLMRetryCount             *int          `json:"llm_retry_count,omitempty" jsonschema:"description=Max retries after LLM timeout or failure,default=2"`
-	MCPToolTimeout            *time.Duration `json:"mcp_tool_timeout,omitempty" jsonschema:"description=Per MCP tool call timeout,default=10m"`
-	ToolTimeout               *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
-	RunTimeout                *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
-	WorkflowMaxContinuations  *int          `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=3"`
+	LLMStreamTimeout         *time.Duration `json:"llm_stream_timeout,omitempty" jsonschema:"description=Max idle time between SSE chunks during LLM streaming. If no data is received for this duration the stream is considered dead and retried.,default=5m"`
+	LLMRetryCount            *int           `json:"llm_retry_count,omitempty" jsonschema:"description=Max retries after LLM timeout or failure,default=2"`
+	MCPToolTimeout           *time.Duration `json:"mcp_tool_timeout,omitempty" jsonschema:"description=Per MCP tool call timeout,default=10m"`
+	ToolTimeout              *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
+	RunTimeout               *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
+	WorkflowMaxContinuations *int           `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=3"`
 }
 
 type MCPs map[string]MCPConfig
@@ -433,12 +433,14 @@ func (c *Config) IsConfigured() bool {
 	return len(c.EnabledProviders()) > 0
 }
 
-// GetLLMStreamTimeout returns the max time for one LLM stream call (default 10m).
+// GetLLMStreamTimeout returns the max idle time between SSE chunks
+// during LLM streaming (default 5m). If no data is received for this
+// duration the stream is considered dead and retried.
 func (c *Config) GetLLMStreamTimeout() time.Duration {
 	if c != nil && c.Options != nil && c.Options.LLMStreamTimeout != nil && *c.Options.LLMStreamTimeout > 0 {
 		return *c.Options.LLMStreamTimeout
 	}
-	return 10 * time.Minute
+	return 5 * time.Minute
 }
 
 // GetLLMRetryCount returns the max retries after LLM timeout/failure (default 2).

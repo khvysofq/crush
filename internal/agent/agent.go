@@ -15,7 +15,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -487,10 +489,14 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		if errors.Is(err, context.Canceled) {
 			break
 		}
-		if currentAssistant != nil && errors.Is(err, context.DeadlineExceeded) && attempt < retryCount {
+		if currentAssistant != nil && attempt < retryCount && isRetryableStreamError(err) {
+			slog.Warn("LLM stream failed, retrying",
+				"attempt", attempt+1,
+				"max_attempts", retryCount+1,
+				"error", err,
+			)
 			_ = a.messages.Delete(ctx, currentAssistant.ID)
 			currentAssistant = nil
-			slog.Debug("LLM stream timed out, retrying", "attempt", attempt+1, "max_attempts", retryCount+1)
 			continue
 		}
 		break
@@ -848,6 +854,40 @@ func estimateHistoryTokens(history []fantasy.Message, prompt, systemPrompt strin
 	}
 	totalChars := len(historyJSON) + utf8.RuneCountInString(prompt) + utf8.RuneCountInString(systemPrompt) + filesSize
 	return int64(totalChars / 4)
+}
+
+// isRetryableStreamError returns true if the error represents a transient
+// failure that is worth retrying: SSE idle timeouts, context deadlines,
+// HTTP 5xx from the provider, network errors, and unexpected EOFs.
+func isRetryableStreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var idleErr *StreamIdleTimeoutError
+	if errors.As(err, &idleErr) {
+		return true
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+
+	var providerErr *fantasy.ProviderError
+	if errors.As(err, &providerErr) && providerErr.StatusCode >= 500 && providerErr.StatusCode < 600 {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	return false
 }
 
 func (a *sessionAgent) getSessionMessages(ctx context.Context, session session.Session) ([]message.Message, error) {
