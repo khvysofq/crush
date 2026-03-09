@@ -264,7 +264,7 @@ type Options struct {
 
 	// Run/agent timeouts and retries (defaults applied when nil or zero).
 	LLMStreamTimeout         *time.Duration `json:"llm_stream_timeout,omitempty" jsonschema:"description=Max idle time between SSE chunks during LLM streaming. If no data is received for this duration the stream is considered dead and retried.,default=5m"`
-	LLMRetryCount            *int           `json:"llm_retry_count,omitempty" jsonschema:"description=Max retries after LLM timeout or failure,default=2"`
+	LLMRetryCount            *int           `json:"llm_retry_count,omitempty" jsonschema:"description=Max retries after LLM timeout or failure,default=16"`
 	MCPToolTimeout           *time.Duration `json:"mcp_tool_timeout,omitempty" jsonschema:"description=Per MCP tool call timeout,default=10m"`
 	ToolTimeout              *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
 	RunTimeout               *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
@@ -443,12 +443,12 @@ func (c *Config) GetLLMStreamTimeout() time.Duration {
 	return 5 * time.Minute
 }
 
-// GetLLMRetryCount returns the max retries after LLM timeout/failure (default 2).
+// GetLLMRetryCount returns the max retries after LLM timeout/failure (default 16).
 func (c *Config) GetLLMRetryCount() int {
 	if c != nil && c.Options != nil && c.Options.LLMRetryCount != nil && *c.Options.LLMRetryCount >= 0 {
 		return *c.Options.LLMRetryCount
 	}
-	return 2
+	return 16
 }
 
 // GetMCPToolTimeout returns the per MCP tool call timeout (default 10m).

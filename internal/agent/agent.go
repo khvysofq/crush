@@ -287,7 +287,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	startTime := time.Now()
 	a.eventPromptSent(call.SessionID)
 
-	retryCount := 3
+	retryCount := 16
 	if a.cfg != nil {
 		retryCount = a.cfg.GetLLMRetryCount()
 	}
@@ -516,6 +516,21 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 			)
 			_ = a.messages.Delete(ctx, currentAssistant.ID)
 			currentAssistant = nil
+			backoff := time.Duration(1<<uint(attempt)) * time.Second
+			const maxBackoff = 2 * time.Minute
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			doContinue := true
+			select {
+			case <-time.After(backoff):
+			case <-genCtx.Done():
+				err = genCtx.Err()
+				doContinue = false
+			}
+			if !doContinue {
+				break
+			}
 			continue
 		}
 		break
