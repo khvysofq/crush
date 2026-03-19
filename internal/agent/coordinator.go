@@ -14,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"charm.land/catwalk/pkg/catwalk"
 	"charm.land/fantasy"
@@ -30,6 +31,7 @@ import (
 	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/session"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/azure"
@@ -77,7 +79,8 @@ type coordinator struct {
 	workflowAgent SessionAgent
 	agents        map[string]SessionAgent
 
-	readyWg errgroup.Group
+	readyWg  errgroup.Group
+	agentSem *semaphore.Weighted
 }
 
 func NewCoordinator(
@@ -99,6 +102,7 @@ func NewCoordinator(
 		filetracker: filetracker,
 		lspManager:  lspManager,
 		agents:      make(map[string]SessionAgent),
+		agentSem:    semaphore.NewWeighted(2),
 	}
 
 	agentCfg, ok := cfg.Agents[config.AgentCoder]
@@ -407,23 +411,41 @@ func (c *coordinator) buildAgent(ctx context.Context, prompt *prompt.Prompt, age
 		Config:               c.cfg,
 	})
 
-	c.readyWg.Go(func() error {
+	if isSubAgent {
+		// Build synchronously for sub-agents to avoid accumulating
+		// goroutines in readyWg that block future coordinator.Run calls.
 		systemPrompt, err := prompt.Build(ctx, large.Model.Provider(), large.Model.Model(), *c.cfg)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		result.SetSystemPrompt(systemPrompt)
-		return nil
-	})
 
-	c.readyWg.Go(func() error {
-		tools, err := c.buildTools(ctx, agent)
+		builtTools, err := c.buildTools(ctx, agent)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		result.SetTools(tools)
-		return nil
-	})
+		result.SetTools(builtTools)
+	} else {
+		// Use readyWg for the initial agents so they build in parallel
+		// during NewCoordinator startup.
+		c.readyWg.Go(func() error {
+			systemPrompt, err := prompt.Build(ctx, large.Model.Provider(), large.Model.Model(), *c.cfg)
+			if err != nil {
+				return err
+			}
+			result.SetSystemPrompt(systemPrompt)
+			return nil
+		})
+
+		c.readyWg.Go(func() error {
+			builtTools, err := c.buildTools(ctx, agent)
+			if err != nil {
+				return err
+			}
+			result.SetTools(builtTools)
+			return nil
+		})
+	}
 
 	return result, nil
 }
@@ -520,6 +542,19 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent) ([]fan
 		if _, isMCP := tool.(*tools.Tool); isMCP {
 			timeout = c.cfg.GetMCPToolTimeout()
 		}
+		// Bash tool has its own internal ToolReportTimeout that returns
+		// partial output to the model while keeping the shell alive in the
+		// background. Wrapping it with an external timeout would race
+		// against the internal one and kill the process prematurely.
+		// job_output and job_kill are lightweight query tools that should
+		// never be artificially timed out either.
+		switch tool.Info().Name {
+		case tools.BashToolName, tools.JobOutputToolName, tools.JobKillToolName:
+			slog.Debug("Skipping WrapWithTimeout for shell tool",
+				"tool", tool.Info().Name,
+				"reason", "has_internal_timeout_handling")
+			timeout = 0
+		}
 		wrapped = append(wrapped, tools.WrapWithTimeout(tool, timeout))
 	}
 	slices.SortFunc(wrapped, func(a, b fantasy.AgentTool) int {
@@ -614,20 +649,51 @@ func (c *coordinator) buildAgentModels(ctx context.Context, isSubAgent bool) (Mo
 
 // wrapWithIdleTimeout returns an *http.Client whose transport is wrapped
 // with SSE idle timeout detection. If client is nil a new one is created.
+// It also sets ResponseHeaderTimeout on the underlying *http.Transport to
+// prevent indefinite blocking when the server accepts the TCP connection
+// but never sends response headers.
 func (c *coordinator) wrapWithIdleTimeout(client *http.Client) *http.Client {
 	if client == nil {
 		client = &http.Client{}
 	}
 	idleTimeout := c.cfg.GetLLMStreamTimeout()
+	slog.Info("Configuring HTTP client timeouts",
+		"idle_timeout", idleTimeout,
+		"header_timeout", idleTimeout)
 	inner := client.Transport
 	if inner == nil {
 		inner = http.DefaultTransport
 	}
+	// Clone the underlying *http.Transport to avoid mutating shared
+	// defaults and set a header timeout so we don't block forever waiting
+	// for the first byte. The transport may be wrapped in a logging layer,
+	// so we also check one level deep.
+	inner = setHeaderTimeout(inner, idleTimeout)
 	client.Transport = &idleTimeoutTransport{
 		inner:       inner,
 		idleTimeout: idleTimeout,
 	}
 	return client
+}
+
+// setHeaderTimeout clones the underlying *http.Transport and sets
+// ResponseHeaderTimeout. It handles both bare transports and transports
+// wrapped inside log.HTTPRoundTripLogger.
+func setHeaderTimeout(rt http.RoundTripper, timeout time.Duration) http.RoundTripper {
+	switch t := rt.(type) {
+	case *http.Transport:
+		cloned := t.Clone()
+		cloned.ResponseHeaderTimeout = timeout
+		return cloned
+	case *log.HTTPRoundTripLogger:
+		if ht, ok := t.Transport.(*http.Transport); ok {
+			cloned := ht.Clone()
+			cloned.ResponseHeaderTimeout = timeout
+			t.Transport = cloned
+		}
+		return t
+	}
+	return rt
 }
 
 func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map[string]string, providerID string) (fantasy.Provider, error) {

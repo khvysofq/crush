@@ -168,7 +168,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		return nil, ErrSessionMissing
 	}
 
-	// Queue the message if busy
+	// Queue the message if busy.
 	if a.IsSessionBusy(call.SessionID) {
 		existing, ok := a.messageQueue.Get(call.SessionID)
 		if !ok {
@@ -178,6 +178,37 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		a.messageQueue.Set(call.SessionID, existing)
 		return nil, nil
 	}
+
+	for {
+		result, err := a.runOnce(ctx, call)
+		if err != nil {
+			slog.Warn("Run loop exiting with error",
+				"session", call.SessionID,
+				"workflow_mode", call.WorkflowMode,
+				"error", err)
+			return result, err
+		}
+		queuedMessages, ok := a.messageQueue.Get(call.SessionID)
+		if !ok || len(queuedMessages) == 0 {
+			slog.Info("Run loop finished, no more queued messages",
+				"session", call.SessionID,
+				"workflow_mode", call.WorkflowMode)
+			return result, nil
+		}
+		slog.Info("Processing queued message",
+			"session", call.SessionID,
+			"remaining", len(queuedMessages)-1)
+		call = queuedMessages[0]
+		a.messageQueue.Set(call.SessionID, queuedMessages[1:])
+	}
+}
+
+func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
+	slog.Info("RunOnce started",
+		"session", call.SessionID,
+		"workflow_mode", call.WorkflowMode,
+		"continuation", call.WorkflowContinuationCount,
+		"is_sub_agent", a.isSubAgent)
 
 	// Copy mutable fields under lock to avoid races with SetTools/SetModels.
 	agentTools := a.tools.Copy()
@@ -225,8 +256,9 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	var wg sync.WaitGroup
 	// Generate title if first message.
 	if len(msgs) == 0 {
-		titleCtx := ctx // Copy to avoid race with ctx reassignment below.
+		titleCtx, titleCancel := context.WithTimeout(ctx, 2*time.Minute)
 		wg.Go(func() {
+			defer titleCancel()
 			a.generateTitle(titleCtx, call.SessionID, call.Prompt)
 		})
 	}
@@ -242,7 +274,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	if len(msgs) > 0 {
 		estimated := estimateHistoryTokens(history, promptForEstimate, systemPrompt, filesSize)
 		if estimated > safeLimit {
-			if summarizeErr := a.Summarize(ctx, call.SessionID, call.ProviderOptions); summarizeErr != nil {
+			if summarizeErr := a.summarize(ctx, call.SessionID, call.ProviderOptions, true); summarizeErr != nil {
 				return nil, summarizeErr
 			}
 			currentSession, err = a.sessions.Get(ctx, call.SessionID)
@@ -476,13 +508,27 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 						threshold = int64(float64(cw) * smallContextWindowRatio)
 					}
 					if (remaining <= threshold) && !a.disableAutoSummarize {
+						slog.Info("Context window limit reached, triggering auto-summarize",
+							"session", call.SessionID,
+							"context_window", cw,
+							"tokens_used", tokens,
+							"remaining", remaining,
+							"threshold", threshold)
 						shouldSummarize = true
 						return true
 					}
 					return false
 				},
 				func(steps []fantasy.StepResult) bool {
-					return hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats)
+					loopDetected := hasRepeatedToolCalls(steps, loopDetectionWindowSize, loopDetectionMaxRepeats)
+					if loopDetected {
+						slog.Warn("Loop detection triggered, stopping stream",
+							"session", call.SessionID,
+							"window_size", loopDetectionWindowSize,
+							"max_repeats", loopDetectionMaxRepeats,
+							"total_steps", len(steps))
+					}
+					return loopDetected
 				},
 			},
 		})
@@ -497,7 +543,7 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 				"session", call.SessionID,
 				"attempt", attempt+1,
 			)
-			if sumErr := a.Summarize(ctx, call.SessionID, call.ProviderOptions); sumErr == nil {
+			if sumErr := a.summarize(ctx, call.SessionID, call.ProviderOptions, true); sumErr == nil {
 				currentSession, _ = a.sessions.Get(ctx, call.SessionID)
 				msgs, _ = a.getSessionMessages(ctx, currentSession)
 				history, files = a.preparePrompt(msgs, call.Attachments...)
@@ -509,9 +555,17 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 			}
 		}
 		if currentAssistant != nil && attempt < retryCount && isRetryableStreamError(err) {
+			var pErr *fantasy.ProviderError
+			retryReason := "unknown"
+			if errors.As(err, &pErr) {
+				retryReason = fmt.Sprintf("provider_%d", pErr.StatusCode)
+			} else if errors.Is(err, io.ErrUnexpectedEOF) {
+				retryReason = "unexpected_eof"
+			}
 			slog.Warn("LLM stream failed, retrying",
 				"attempt", attempt+1,
 				"max_attempts", retryCount+1,
+				"retry_reason", retryReason,
 				"error", err,
 			)
 			_ = a.messages.Delete(ctx, currentAssistant.ID)
@@ -539,6 +593,20 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 	a.eventPromptResponded(call.SessionID, time.Since(startTime).Truncate(time.Second))
 
 	if err != nil {
+		var provErr *fantasy.ProviderError
+		errType := "unknown"
+		if errors.As(err, &provErr) {
+			errType = fmt.Sprintf("provider_%d", provErr.StatusCode)
+		} else if errors.Is(err, context.Canceled) {
+			errType = "canceled"
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			errType = "deadline_exceeded"
+		}
+		slog.Warn("Stream completed with error",
+			"session", call.SessionID,
+			"error_type", errType,
+			"error", err)
+
 		isCancelErr := errors.Is(err, context.Canceled)
 		isPermissionErr := errors.Is(err, permission.ErrorPermissionDenied)
 		if currentAssistant == nil {
@@ -637,34 +705,127 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		if updateErr != nil {
 			return nil, updateErr
 		}
+
+		// In workflow mode, transient errors (provider 429/5xx, network
+		// failures, etc.) should not permanently kill the workflow. Queue
+		// a continuation so the model can recover and resume the task.
+		// We only skip continuation for deliberate stops: user cancel,
+		// permission denied, and no-credits (which need user action).
+		if call.WorkflowMode && !isCancelErr && !isPermissionErr && !errors.Is(err, hyper.ErrNoCredits) {
+			maxCont := 3
+			if a.cfg != nil {
+				maxCont = a.cfg.GetWorkflowMaxContinuations()
+			}
+			if call.WorkflowContinuationCount < maxCont {
+				continuationCall := call
+				continuationCall.Prompt = fmt.Sprintf(
+					"The previous response encountered an error (%s). Please continue the task from where you left off. Do not repeat completed work.",
+					errType,
+				)
+				continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
+				existing, _ := a.messageQueue.Get(call.SessionID)
+				if existing == nil {
+					existing = []SessionAgentCall{}
+				}
+				existing = append(existing, continuationCall)
+				a.messageQueue.Set(call.SessionID, existing)
+				slog.Info("Workflow continuation queued after error",
+					"session", call.SessionID,
+					"count", continuationCall.WorkflowContinuationCount,
+					"max", maxCont,
+					"error_type", errType)
+				// Return nil error so Run() processes the queued
+				// continuation instead of propagating the failure.
+				return result, nil
+			}
+			slog.Warn("Workflow continuation limit reached on error path",
+				"session", call.SessionID,
+				"count", call.WorkflowContinuationCount,
+				"max", maxCont,
+				"error_type", errType)
+		}
 		return nil, err
 	}
 
-	// Workflow mode: optionally re-queue a continuation so the model continues until done.
-	if call.WorkflowMode && currentAssistant != nil && currentAssistant.FinishReason() == message.FinishReasonEndTurn {
-		maxCont := 3
-		if a.cfg != nil {
-			maxCont = a.cfg.GetWorkflowMaxContinuations()
+	// Workflow mode: optionally re-queue a continuation so the model
+	// continues until done. We continue on:
+	//   - EndTurn: model chose to stop, but task may not be complete.
+	//   - Unknown: transient network/provider error.
+	//   - MaxTokens: output was truncated by token limit.
+	//   - ToolUse: a StopCondition (context window or loop detection)
+	//     fired while the model was still making tool calls. Without
+	//     this the workflow would silently stop mid-task.
+	if call.WorkflowMode && currentAssistant != nil {
+		fr := currentAssistant.FinishReason()
+		shouldContinue := fr == message.FinishReasonEndTurn ||
+			fr == message.FinishReasonUnknown ||
+			fr == message.FinishReasonMaxTokens ||
+			fr == message.FinishReasonToolUse
+
+		slog.Info("Workflow continuation check",
+			"session", call.SessionID,
+			"finish_reason", fr,
+			"should_continue", shouldContinue,
+			"continuation_count", call.WorkflowContinuationCount)
+
+		// If the stream ended with an unknown reason (e.g. network_error)
+		// and produced no useful content, remove the empty assistant
+		// message so it doesn't pollute the conversation history.
+		if fr == message.FinishReasonUnknown &&
+			currentAssistant.Content().Text == "" &&
+			len(currentAssistant.ToolCalls()) == 0 {
+			slog.Warn("Stream finished with unknown reason, cleaning up empty response",
+				"session", call.SessionID)
+			_ = a.messages.Delete(ctx, currentAssistant.ID)
 		}
-		if call.WorkflowContinuationCount < maxCont {
-			continuationCall := call
-			continuationCall.Prompt = "If the task described above is not yet fully complete, continue now. Do not repeat completed work."
-			continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
-			existing, _ := a.messageQueue.Get(call.SessionID)
-			if existing == nil {
-				existing = []SessionAgentCall{}
+
+		if shouldContinue {
+			maxCont := 3
+			if a.cfg != nil {
+				maxCont = a.cfg.GetWorkflowMaxContinuations()
 			}
-			existing = append(existing, continuationCall)
-			a.messageQueue.Set(call.SessionID, existing)
+			if call.WorkflowContinuationCount < maxCont {
+				continuationCall := call
+				switch fr {
+				case message.FinishReasonUnknown:
+					continuationCall.Prompt = "The previous response was interrupted due to a transient error. Please continue the task from where you left off. Do not repeat completed work."
+				case message.FinishReasonToolUse:
+					// StopCondition fired mid-tool-use (e.g. loop detection
+					// or context window). Tell the model what happened so it
+					// can adjust its approach.
+					continuationCall.Prompt = "The previous response was interrupted because a safety limit was reached (possible loop detection or context window limit). Please continue the task from where you left off. If you were polling a background job, consider waiting longer between checks. Do not repeat completed work."
+				default:
+					continuationCall.Prompt = "If the task described above is not yet fully complete, continue now. Do not repeat completed work."
+				}
+				continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
+				existing, _ := a.messageQueue.Get(call.SessionID)
+				if existing == nil {
+					existing = []SessionAgentCall{}
+				}
+				existing = append(existing, continuationCall)
+				a.messageQueue.Set(call.SessionID, existing)
+				slog.Info("Workflow continuation queued",
+					"session", call.SessionID,
+					"count", continuationCall.WorkflowContinuationCount,
+					"max", maxCont,
+					"reason", fr)
+			} else {
+				slog.Warn("Workflow continuation limit reached",
+					"session", call.SessionID,
+					"count", call.WorkflowContinuationCount,
+					"max", maxCont,
+					"finish_reason", fr)
+			}
 		}
 	}
 
 	if shouldSummarize {
-		a.activeRequests.Del(call.SessionID)
-		if summarizeErr := a.Summarize(genCtx, call.SessionID, call.ProviderOptions); summarizeErr != nil {
-			return nil, summarizeErr
+		slog.Info("Auto-summarize triggered", "session", call.SessionID)
+		if summarizeErr := a.summarize(genCtx, call.SessionID, call.ProviderOptions, true); summarizeErr != nil {
+			slog.Warn("Auto-summarize failed, continuing without summary",
+				"session", call.SessionID, "error", summarizeErr)
 		}
-		// If the agent wasn't done...
+		// If the agent wasn't done, re-queue with context about the interruption.
 		if len(currentAssistant.ToolCalls()) > 0 {
 			existing, ok := a.messageQueue.Get(call.SessionID)
 			if !ok {
@@ -676,24 +837,23 @@ func (a *sessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy
 		}
 	}
 
-	// Release active request before processing queued messages.
-	a.activeRequests.Del(call.SessionID)
-	cancel()
-
-	queuedMessages, ok := a.messageQueue.Get(call.SessionID)
-	if !ok || len(queuedMessages) == 0 {
-		return result, err
-	}
-	// There are queued messages restart the loop.
-	firstQueuedMessage := queuedMessages[0]
-	a.messageQueue.Set(call.SessionID, queuedMessages[1:])
-	return a.Run(ctx, firstQueuedMessage)
+	slog.Info("Run completed", "session", call.SessionID)
+	return result, nil
 }
 
 func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fantasy.ProviderOptions) error {
-	if a.IsSessionBusy(sessionID) {
+	return a.summarize(ctx, sessionID, opts, false)
+}
+
+// summarize performs conversation summarization. When internal is true, the
+// IsSessionBusy check is skipped so that callers inside Run (which already
+// hold the activeRequests entry) can summarize without deadlocking.
+func (a *sessionAgent) summarize(ctx context.Context, sessionID string, opts fantasy.ProviderOptions, internal bool) error {
+	if !internal && a.IsSessionBusy(sessionID) {
 		return ErrSessionBusy
 	}
+
+	slog.Info("Summarize started", "session", sessionID)
 
 	// Copy mutable fields under lock to avoid races with SetModels.
 	largeModel := a.largeModel.Get()
@@ -714,9 +874,11 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 
 	aiMsgs, _ := a.preparePrompt(msgs)
 
+	// Use a separate key so we don't overwrite Run's activeRequests entry.
+	sumKey := sessionID + "-summarize"
 	genCtx, cancel := context.WithCancel(ctx)
-	a.activeRequests.Set(sessionID, cancel)
-	defer a.activeRequests.Del(sessionID)
+	a.activeRequests.Set(sumKey, cancel)
+	defer a.activeRequests.Del(sumKey)
 	defer cancel()
 
 	agent := fantasy.NewAgent(largeModel.Model,
@@ -767,7 +929,7 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 	if err != nil {
 		isCancelErr := errors.Is(err, context.Canceled)
 		if isCancelErr {
-			// User cancelled summarize we need to remove the summary message.
+			// User cancelled summarize; remove the summary message.
 			deleteErr := a.messages.Delete(ctx, summaryMessage.ID)
 			return deleteErr
 		}
@@ -800,6 +962,8 @@ func (a *sessionAgent) Summarize(ctx context.Context, sessionID string, opts fan
 	currentSession.CompletionTokens = usage.OutputTokens
 	currentSession.PromptTokens = 0
 	_, err = a.sessions.Save(genCtx, currentSession)
+
+	slog.Info("Summarize completed", "session", sessionID)
 	return err
 }
 
@@ -892,7 +1056,8 @@ func estimateHistoryTokens(history []fantasy.Message, prompt, systemPrompt strin
 
 // isRetryableStreamError returns true if the error represents a transient
 // failure that is worth retrying: SSE idle timeouts, context deadlines,
-// HTTP 5xx from the provider, network errors, and unexpected EOFs.
+// HTTP 429 rate limits, HTTP 5xx from the provider, network errors, and
+// unexpected EOFs.
 func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
@@ -908,7 +1073,48 @@ func isRetryableStreamError(err error) bool {
 	}
 
 	var providerErr *fantasy.ProviderError
-	if errors.As(err, &providerErr) && providerErr.StatusCode >= 500 && providerErr.StatusCode < 600 {
+	if errors.As(err, &providerErr) {
+		if providerErr.StatusCode >= 500 && providerErr.StatusCode < 600 {
+			return true
+		}
+		if providerErr.StatusCode == 429 {
+			return true
+		}
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	return false
+}
+
+// isRateLimitOrTransientError checks whether an error is a transient
+// failure suitable for retry at the agent-tool layer. This covers 429
+// rate limits, 5xx server errors, network errors, idle timeouts, and
+// unexpected EOFs.
+func isRateLimitOrTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var providerErr *fantasy.ProviderError
+	if errors.As(err, &providerErr) {
+		if providerErr.StatusCode == 429 {
+			return true
+		}
+		if providerErr.StatusCode >= 500 && providerErr.StatusCode < 600 {
+			return true
+		}
+	}
+
+	var idleErr *StreamIdleTimeoutError
+	if errors.As(err, &idleErr) {
 		return true
 	}
 
@@ -1150,10 +1356,14 @@ func (a *sessionAgent) CancelAll() {
 		a.Cancel(key) // key is sessionID
 	}
 
-	timeout := time.After(5 * time.Second)
+	timeout := time.After(30 * time.Second)
 	for a.IsBusy() {
 		select {
 		case <-timeout:
+			slog.Warn("CancelAll timed out, force clearing active requests")
+			for key := range a.activeRequests.Seq2() {
+				a.activeRequests.Del(key)
+			}
 			return
 		default:
 			time.Sleep(200 * time.Millisecond)

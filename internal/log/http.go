@@ -62,6 +62,31 @@ func (h *HTTPRoundTripLogger) RoundTrip(req *http.Request) (*http.Response, erro
 		return resp, err
 	}
 
+	// CRITICAL: Do NOT drain SSE/streaming response bodies. Draining
+	// reads the entire stream into memory before returning, which:
+	//   1. Blocks forever if the stream stalls (no data but connection
+	//      stays open), preventing the idle timeout transport from
+	//      detecting the hang.
+	//   2. Defeats the idleTimeoutTransport which wraps resp.Body AFTER
+	//      this RoundTrip returns. If we drain here, the idle timeout
+	//      reader is never applied.
+	//   3. Produces enormous log entries (multiple MB per SSE stream).
+	// For streaming responses we log only headers; the body is passed
+	// through untouched so the idle timeout transport can wrap it.
+	if isSSEOrStreamingResponse(resp) {
+		if slog.Default().Enabled(req.Context(), slog.LevelDebug) {
+			slog.Debug(
+				"HTTP Response (streaming, body not logged)",
+				"status_code", resp.StatusCode,
+				"status", resp.Status,
+				"headers", formatHeaders(resp.Header),
+				"content_type", resp.Header.Get("Content-Type"),
+				"duration_ms", duration.Milliseconds(),
+			)
+		}
+		return resp, nil
+	}
+
 	save, resp.Body, err = drainBody(resp.Body)
 	if slog.Default().Enabled(req.Context(), slog.LevelDebug) {
 		slog.Debug(
@@ -76,6 +101,23 @@ func (h *HTTPRoundTripLogger) RoundTrip(req *http.Request) (*http.Response, erro
 		)
 	}
 	return resp, err
+}
+
+// isSSEOrStreamingResponse returns true if the response appears to be a
+// Server-Sent Events stream or similar long-lived streaming response that
+// should not be fully read for logging.
+func isSSEOrStreamingResponse(resp *http.Response) bool {
+	ct := resp.Header.Get("Content-Type")
+	if strings.Contains(ct, "text/event-stream") ||
+		strings.Contains(ct, "application/x-ndjson") {
+		return true
+	}
+	for _, v := range resp.TransferEncoding {
+		if strings.EqualFold(v, "chunked") {
+			return true
+		}
+	}
+	return false
 }
 
 func bodyToString(body io.ReadCloser) string {

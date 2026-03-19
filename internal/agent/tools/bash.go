@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -240,11 +241,18 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 			// If explicitly requested as background, start immediately with detached context
 			if params.RunInBackground {
 				startTime := time.Now()
+				slog.Info("Bash tool starting background command",
+					"call_id", call.ID,
+					"command", params.Command,
+					"working_dir", execWorkingDir,
+					"description", params.Description)
 				bgManager := shell.GetBackgroundShellManager()
 				bgManager.Cleanup()
 				// Use background context so it continues after tool returns
 				bgShell, err := bgManager.Start(context.Background(), execWorkingDir, blockFuncs(), params.Command, params.Description)
 				if err != nil {
+					slog.Warn("Bash tool failed to start background shell",
+						"call_id", call.ID, "error", err)
 					return fantasy.NewTextErrorResponse(fmt.Sprintf("Error starting background shell: %v", err)), nil
 				}
 
@@ -254,6 +262,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 
 				if done {
 					// Command failed or completed very quickly
+					slog.Info("Bash background command completed immediately",
+						"call_id", call.ID,
+						"shell_id", bgShell.ID,
+						"exit_code", shell.ExitCode(execErr),
+						"elapsed_ms", time.Since(startTime).Milliseconds())
 					bgManager.Remove(bgShell.ID)
 
 					interrupted := shell.IsInterrupt(execErr)
@@ -292,6 +305,9 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				}
 
 				// Still running after fast-failure check - return as background job
+				slog.Info("Bash background command still running after fast-failure check",
+					"call_id", call.ID,
+					"shell_id", bgShell.ID)
 				metadata := BashResponseMetadata{
 					StartTime:        startTime.UnixMilli(),
 					EndTime:          time.Now().UnixMilli(),
@@ -304,16 +320,34 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 				return fantasy.WithResponseMetadata(fantasy.NewTextResponse(response), metadata), nil
 			}
 
-			// Start synchronous execution with auto-background support
+			// Start synchronous execution with auto-background support.
+			// NOTE: The bash tool is NOT wrapped with WrapWithTimeout
+			// (see coordinator.go). The only way ctx.Done() fires here
+			// is user cancellation, not an artificial timeout. This
+			// ensures long-running commands (e.g. compilation) are never
+			// killed by a tool timeout. After ToolReportTimeout (10 min)
+			// the tool returns partial output and promotes the command to
+			// a background job that can be polled with job_output.
 			startTime := time.Now()
+			slog.Info("Bash tool starting foreground command",
+				"call_id", call.ID,
+				"command", params.Command,
+				"working_dir", execWorkingDir,
+				"description", params.Description,
+				"report_timeout", ToolReportTimeout)
 
 			// Start with detached context so it can survive if moved to background
 			bgManager := shell.GetBackgroundShellManager()
 			bgManager.Cleanup()
 			bgShell, err := bgManager.Start(context.Background(), execWorkingDir, blockFuncs(), params.Command, params.Description)
 			if err != nil {
+				slog.Warn("Bash tool failed to start shell",
+					"call_id", call.ID, "error", err)
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("Error starting shell: %v", err)), nil
 			}
+			slog.Info("Bash tool shell started, waiting for completion",
+				"call_id", call.ID,
+				"shell_id", bgShell.ID)
 
 			// Wait for completion, tool report timeout (10 min), or context cancellation.
 			// On report timeout we return partial output without killing the shell.
@@ -335,9 +369,18 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 					}
 				case <-reportTimeout:
 					// Report back partial output without killing the command.
+					slog.Info("Bash tool report timeout reached, promoting to background job",
+						"call_id", call.ID,
+						"shell_id", bgShell.ID,
+						"elapsed", time.Since(startTime).Round(time.Second))
 					stdout, stderr, done, execErr = bgShell.GetOutput()
 					break waitLoop
 				case <-ctx.Done():
+					slog.Warn("Bash tool context cancelled (user cancel), killing shell",
+						"call_id", call.ID,
+						"shell_id", bgShell.ID,
+						"elapsed", time.Since(startTime).Round(time.Second),
+						"error", ctx.Err())
 					bgManager.Kill(bgShell.ID)
 					return fantasy.ToolResponse{}, ctx.Err()
 				}
@@ -345,6 +388,11 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 
 			if done {
 				// Command completed - return synchronously.
+				slog.Info("Bash tool command completed synchronously",
+					"call_id", call.ID,
+					"shell_id", bgShell.ID,
+					"exit_code", shell.ExitCode(execErr),
+					"elapsed", time.Since(startTime).Round(time.Second))
 				bgManager.Remove(bgShell.ID)
 
 				interrupted := shell.IsInterrupt(execErr)
@@ -384,10 +432,18 @@ func NewBashTool(permissions permission.Service, workingDir string, attribution 
 
 			// Command still running after ToolReportTimeout: return partial output and
 			// leave the shell in the background manager (do not Remove or Kill).
+			// The model can use job_output to poll for new output or job_kill to
+			// terminate the command.
+			slog.Info("Bash tool returning partial output, command still running as background job",
+				"call_id", call.ID,
+				"shell_id", bgShell.ID,
+				"elapsed", time.Since(startTime).Round(time.Second),
+				"stdout_len", len(stdout),
+				"stderr_len", len(stderr))
 			stdout = truncateOutput(stdout)
 			stderr = truncateOutput(stderr)
 			var partial strings.Builder
-			partial.WriteString("Command still running after 10 minutes. Partial output (truncated) below. Shell ID: ")
+			partial.WriteString(fmt.Sprintf("Command still running after %s. Partial output (truncated) below. Shell ID: ", ToolReportTimeout.Round(time.Second)))
 			partial.WriteString(bgShell.ID)
 			partial.WriteString(". Use job_output to fetch more output or job_kill to terminate.\n\n")
 			if stdout != "" {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -268,7 +269,7 @@ type Options struct {
 	MCPToolTimeout           *time.Duration `json:"mcp_tool_timeout,omitempty" jsonschema:"description=Per MCP tool call timeout,default=10m"`
 	ToolTimeout              *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
 	RunTimeout               *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
-	WorkflowMaxContinuations *int           `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=3"`
+	WorkflowMaxContinuations *int           `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=200"`
 }
 
 type MCPs map[string]MCPConfig
@@ -475,12 +476,19 @@ func (c *Config) GetRunTimeout() time.Duration {
 	return 0
 }
 
-// GetWorkflowMaxContinuations returns the max continuation rounds in workflow mode (default 3).
+// GetWorkflowMaxContinuations returns the max continuation rounds in
+// workflow mode (default 200). Setting the value to 0 in config means
+// unlimited (returns math.MaxInt32). The high default ensures complex
+// tasks (e.g. multi-step bug fixes with long-running compilation) can
+// complete without hitting the limit prematurely.
 func (c *Config) GetWorkflowMaxContinuations() int {
 	if c != nil && c.Options != nil && c.Options.WorkflowMaxContinuations != nil && *c.Options.WorkflowMaxContinuations >= 0 {
+		if *c.Options.WorkflowMaxContinuations == 0 {
+			return math.MaxInt32
+		}
 		return *c.Options.WorkflowMaxContinuations
 	}
-	return 3
+	return 200
 }
 
 func (c *Config) GetModel(provider, model string) *catwalk.Model {

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"charm.land/fantasy"
 
 	"github.com/charmbracelet/crush/internal/agent/prompt"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/message"
 )
 
 //go:embed templates/agent_tool.md
@@ -23,6 +25,13 @@ type AgentParams struct {
 
 const (
 	AgentToolName = "agent"
+
+	// maxAgentToolRetries is the maximum number of retry attempts for
+	// transient errors (e.g. 429 rate limits) in agent tool calls.
+	maxAgentToolRetries = 9
+
+	// maxAgentToolBackoff caps the exponential backoff at 256 seconds.
+	maxAgentToolBackoff = 256 * time.Second
 )
 
 func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) {
@@ -57,6 +66,17 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				return fantasy.ToolResponse{}, errors.New("agent message id missing from context")
 			}
 
+			slog.Info("Agent tool waiting for concurrency slot",
+				"parent_session", sessionID, "call_id", call.ID)
+			if err := c.agentSem.Acquire(ctx, 1); err != nil {
+				slog.Warn("Agent tool canceled while waiting for slot",
+					"parent_session", sessionID, "call_id", call.ID, "error", err)
+				return fantasy.NewTextErrorResponse("agent execution canceled while waiting"), nil
+			}
+			defer c.agentSem.Release(1)
+			slog.Info("Agent tool acquired slot, starting execution",
+				"parent_session", sessionID, "call_id", call.ID)
+
 			agentToolSessionID := c.sessions.CreateAgentToolSessionID(agentMessageID, call.ID)
 			session, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, sessionID, "New Agent Session")
 			if err != nil {
@@ -73,7 +93,8 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				return fantasy.ToolResponse{}, errors.New("model provider not configured")
 			}
 			provOpts := getProviderOptions(model, providerCfg)
-			result, err := agent.Run(ctx, SessionAgentCall{
+
+			agentCall := SessionAgentCall{
 				SessionID:        session.ID,
 				Prompt:           params.Prompt,
 				MaxOutputTokens:  maxTokens,
@@ -83,11 +104,19 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 				TopK:             model.ModelCfg.TopK,
 				FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
 				PresencePenalty:  model.ModelCfg.PresencePenalty,
-			})
-			if err != nil {
-				slog.Warn("Agent tool failed", "error", err, "session", session.ID)
+			}
+
+			var result *fantasy.AgentResult
+			var attempts int
+			for attempts = range maxAgentToolRetries {
+				result, err = agent.Run(ctx, agentCall)
+				if err == nil {
+					break
+				}
 
 				if isContextOverflowError(err) {
+					slog.Warn("Agent tool context overflow, summarizing",
+						"session", session.ID, "attempt", attempts+1)
 					if sumErr := agent.Summarize(ctx, session.ID, provOpts); sumErr == nil {
 						result, err = agent.Run(ctx, SessionAgentCall{
 							SessionID:        session.ID,
@@ -100,13 +129,48 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 							FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
 							PresencePenalty:  model.ModelCfg.PresencePenalty,
 						})
+						if err == nil {
+							break
+						}
 					}
 				}
 
-				if err != nil {
-					return fantasy.NewTextErrorResponse("error generating response"), nil
+				if !isRateLimitOrTransientError(err) {
+					break
+				}
+				if ctx.Err() != nil {
+					break
+				}
+
+				backoff := time.Duration(1<<uint(attempts+1)) * time.Second
+				if backoff > maxAgentToolBackoff {
+					backoff = maxAgentToolBackoff
+				}
+				slog.Warn("Agent tool transient error, retrying",
+					"attempt", attempts+1,
+					"max_attempts", maxAgentToolRetries,
+					"backoff", backoff,
+					"error", err,
+					"session", session.ID)
+				select {
+				case <-time.After(backoff):
+				case <-ctx.Done():
+					err = ctx.Err()
 				}
 			}
+
+			if err != nil {
+				c.cleanupOrphanedAssistantMessages(ctx, session.ID, err)
+				slog.Warn("Agent tool failed after retries",
+					"error", err,
+					"session", session.ID,
+					"attempts", attempts+1)
+				return fantasy.NewTextErrorResponse("error generating response"), nil
+			}
+
+			slog.Info("Agent tool completed successfully",
+				"session", session.ID, "attempts", attempts+1)
+
 			updatedSession, err := c.sessions.Get(ctx, session.ID)
 			if err != nil {
 				return fantasy.ToolResponse{}, fmt.Errorf("error getting session: %s", err)
@@ -124,4 +188,30 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 			}
 			return fantasy.NewTextResponse(result.Response.Content.Text()), nil
 		}), nil
+}
+
+// cleanupOrphanedAssistantMessages ensures the last assistant message in
+// a sub-agent session has proper finish state so the UI does not show a
+// stuck "Thinking..." indicator.
+func (c *coordinator) cleanupOrphanedAssistantMessages(ctx context.Context, sessionID string, originalErr error) {
+	msgs, listErr := c.messages.List(ctx, sessionID)
+	if listErr != nil {
+		slog.Warn("Failed to list messages for cleanup",
+			"session", sessionID, "error", listErr)
+		return
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == message.Assistant && !msgs[i].IsFinished() {
+			msgs[i].FinishThinking()
+			msgs[i].AddFinish(message.FinishReasonError, "Agent tool failed", originalErr.Error())
+			if updateErr := c.messages.Update(ctx, msgs[i]); updateErr != nil {
+				slog.Warn("Failed to update orphaned assistant message",
+					"session", sessionID, "message_id", msgs[i].ID, "error", updateErr)
+			} else {
+				slog.Info("Cleaned up orphaned assistant message",
+					"session", sessionID, "message_id", msgs[i].ID)
+			}
+			break
+		}
+	}
 }

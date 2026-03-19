@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -71,6 +72,17 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 			if err != nil {
 				return fantasy.NewTextErrorResponse(err.Error()), nil
 			}
+
+			slog.Info("Agentic fetch tool waiting for concurrency slot",
+				"parent_session", validationResult.SessionID, "call_id", call.ID)
+			if err := c.agentSem.Acquire(ctx, 1); err != nil {
+				slog.Warn("Agentic fetch tool canceled while waiting for slot",
+					"parent_session", validationResult.SessionID, "call_id", call.ID, "error", err)
+				return fantasy.NewTextErrorResponse("fetch execution canceled while waiting"), nil
+			}
+			defer c.agentSem.Release(1)
+			slog.Info("Agentic fetch tool acquired slot, starting execution",
+				"parent_session", validationResult.SessionID, "call_id", call.ID)
 
 			// Determine description based on mode.
 			var description string
@@ -200,7 +212,7 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				maxTokens = small.ModelCfg.MaxTokens
 			}
 
-			result, err := agent.Run(ctx, SessionAgentCall{
+			fetchCall := SessionAgentCall{
 				SessionID:        session.ID,
 				Prompt:           fullPrompt,
 				MaxOutputTokens:  maxTokens,
@@ -210,10 +222,49 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 				TopK:             small.ModelCfg.TopK,
 				FrequencyPenalty: small.ModelCfg.FrequencyPenalty,
 				PresencePenalty:  small.ModelCfg.PresencePenalty,
-			})
+			}
+
+			var result *fantasy.AgentResult
+			var attempts int
+			for attempts = range maxAgentToolRetries {
+				result, err = agent.Run(ctx, fetchCall)
+				if err == nil {
+					break
+				}
+				if !isRateLimitOrTransientError(err) {
+					break
+				}
+				if ctx.Err() != nil {
+					break
+				}
+				backoff := time.Duration(1<<uint(attempts+1)) * time.Second
+				if backoff > maxAgentToolBackoff {
+					backoff = maxAgentToolBackoff
+				}
+				slog.Warn("Agentic fetch tool transient error, retrying",
+					"attempt", attempts+1,
+					"max_attempts", maxAgentToolRetries,
+					"backoff", backoff,
+					"error", err,
+					"session", session.ID)
+				select {
+				case <-time.After(backoff):
+				case <-ctx.Done():
+					err = ctx.Err()
+				}
+			}
+
 			if err != nil {
+				c.cleanupOrphanedAssistantMessages(ctx, session.ID, err)
+				slog.Warn("Agentic fetch tool failed after retries",
+					"error", err,
+					"session", session.ID,
+					"attempts", attempts+1)
 				return fantasy.NewTextErrorResponse("error generating response"), nil
 			}
+
+			slog.Info("Agentic fetch tool completed successfully",
+				"session", session.ID, "attempts", attempts+1)
 
 			updatedSession, err := c.sessions.Get(ctx, session.ID)
 			if err != nil {

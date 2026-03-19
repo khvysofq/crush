@@ -87,9 +87,9 @@ func TestIsRetryableStreamError(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "provider 429 error not retryable at this layer",
+			name: "provider 429 error is retryable",
 			err:  &fantasy.ProviderError{StatusCode: 429, Message: "rate limited"},
-			want: false,
+			want: true,
 		},
 		{
 			name: "net.OpError (connection refused)",

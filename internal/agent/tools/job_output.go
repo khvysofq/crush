@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"charm.land/fantasy"
@@ -41,10 +42,20 @@ func NewJobOutputTool() fantasy.AgentTool {
 			bgManager := shell.GetBackgroundShellManager()
 			bgShell, ok := bgManager.Get(params.ShellID)
 			if !ok {
+				slog.Warn("Job output requested for unknown shell",
+					"call_id", call.ID,
+					"shell_id", params.ShellID)
 				return fantasy.NewTextErrorResponse(fmt.Sprintf("background shell not found: %s", params.ShellID)), nil
 			}
 
 			stdout, stderr, done, err := bgShell.GetOutput()
+			slog.Info("Job output polled",
+				"call_id", call.ID,
+				"shell_id", params.ShellID,
+				"command", bgShell.Command,
+				"done", done,
+				"stdout_len", len(stdout),
+				"stderr_len", len(stderr))
 			stdout = truncateOutput(stdout)
 			stderr = truncateOutput(stderr)
 
