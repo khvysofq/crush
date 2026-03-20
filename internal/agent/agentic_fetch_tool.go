@@ -260,7 +260,11 @@ func (c *coordinator) agenticFetchTool(_ context.Context, client *http.Client) (
 					"error", err,
 					"session", session.ID,
 					"attempts", attempts+1)
-				return fantasy.NewTextErrorResponse("error generating response"), nil
+				errMsg := fmt.Sprintf(
+					"[FETCH TOOL FAILED] The fetch sub-agent failed after "+
+						"%d attempt(s). Error: %v",
+					attempts+1, err)
+				return fantasy.NewTextErrorResponse(errMsg), nil
 			}
 
 			slog.Info("Agentic fetch tool completed successfully",

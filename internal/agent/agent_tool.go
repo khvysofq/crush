@@ -165,7 +165,15 @@ func (c *coordinator) agentTool(ctx context.Context) (fantasy.AgentTool, error) 
 					"error", err,
 					"session", session.ID,
 					"attempts", attempts+1)
-				return fantasy.NewTextErrorResponse("error generating response"), nil
+				// Return a detailed error so the parent LLM can clearly
+				// distinguish a failed sub-agent from a successful one and
+				// decide whether to retry with a different approach.
+				errMsg := fmt.Sprintf(
+					"[AGENT TOOL FAILED] The sub-agent failed to complete "+
+						"the task after %d attempt(s). Error: %v. "+
+						"The task prompt was: %.200s",
+					attempts+1, err, params.Prompt)
+				return fantasy.NewTextErrorResponse(errMsg), nil
 			}
 
 			slog.Info("Agent tool completed successfully",

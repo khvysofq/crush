@@ -495,7 +495,20 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 				return a.messages.Update(genCtx, *currentAssistant)
 			},
 			StopWhen: []fantasy.StopCondition{
-				func(_ []fantasy.StepResult) bool {
+				func(steps []fantasy.StepResult) bool {
+					// If the last step was truncated by max_tokens, the LLM
+					// may have been mid-edit/write. Give it one more step to
+					// complete the interrupted output before enforcing the
+					// context window limit. Without this, large Edit/Write
+					// tool calls get truncated and left in "in progress"
+					// state with no chance to recover.
+					if len(steps) > 0 && steps[len(steps)-1].FinishReason == fantasy.FinishReasonLength {
+						slog.Info("Skipping context window check: last step was truncated by max_tokens, allowing continuation",
+							"session", call.SessionID,
+							"total_steps", len(steps))
+						return false
+					}
+
 					cw := int64(largeModel.CatwalkCfg.ContextWindow)
 					tokens := currentSession.CompletionTokens + currentSession.PromptTokens
 					remaining := cw - tokens
@@ -745,6 +758,65 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 				"error_type", errType)
 		}
 		return nil, err
+	}
+
+	// Clean up any tool calls left in "in progress" state. This happens
+	// when the LLM hit max_tokens while generating tool call input
+	// (e.g. a large Edit/Write), truncating the response. The tool call
+	// was started (OnToolInputStart) but never completed
+	// (OnToolInputDone), so it shows as "still executing" in the UI.
+	// We finalize them here and create placeholder tool results so the
+	// conversation history stays consistent.
+	if currentAssistant != nil {
+		toolCalls := currentAssistant.ToolCalls()
+		msgs, _ := a.messages.List(ctx, currentAssistant.SessionID)
+		needsUpdate := false
+		for _, tc := range toolCalls {
+			if tc.Finished {
+				continue
+			}
+			slog.Warn("Finalizing unfinished tool call after stream completion",
+				"session", call.SessionID,
+				"tool_call_id", tc.ID,
+				"tool_name", tc.Name,
+				"finish_reason", currentAssistant.FinishReason())
+			tc.Finished = true
+			tc.Input = "{}"
+			currentAssistant.AddToolCall(tc)
+			needsUpdate = true
+
+			// Check whether a tool result already exists for this call.
+			found := false
+			for _, msg := range msgs {
+				if msg.Role == message.Tool {
+					for _, tr := range msg.ToolResults() {
+						if tr.ToolCallID == tc.ID {
+							found = true
+							break
+						}
+					}
+				}
+				if found {
+					break
+				}
+			}
+			if !found {
+				_, _ = a.messages.Create(ctx, currentAssistant.SessionID, message.CreateMessageParams{
+					Role: message.Tool,
+					Parts: []message.ContentPart{
+						message.ToolResult{
+							ToolCallID: tc.ID,
+							Name:       tc.Name,
+							Content:    "Tool call was interrupted because the model output was truncated (max_tokens limit). The operation may not have completed.",
+							IsError:    true,
+						},
+					},
+				})
+			}
+		}
+		if needsUpdate {
+			_ = a.messages.Update(ctx, *currentAssistant)
+		}
 	}
 
 	// Workflow mode: optionally re-queue a continuation so the model
