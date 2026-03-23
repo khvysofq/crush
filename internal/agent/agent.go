@@ -84,6 +84,7 @@ type SessionAgentCall struct {
 	// Workflow mode: follow user instructions to completion with optional continuation.
 	WorkflowMode              bool
 	WorkflowContinuationCount int
+	WorkflowEndTurnCount      int
 }
 
 type SessionAgent interface {
@@ -838,7 +839,8 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 			"session", call.SessionID,
 			"finish_reason", fr,
 			"should_continue", shouldContinue,
-			"continuation_count", call.WorkflowContinuationCount)
+			"continuation_count", call.WorkflowContinuationCount,
+			"end_turn_count", call.WorkflowEndTurnCount)
 
 		// If the stream ended with an unknown reason (e.g. network_error)
 		// and produced no useful content, remove the empty assistant
@@ -856,9 +858,25 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 			if a.cfg != nil {
 				maxCont = a.cfg.GetWorkflowMaxContinuations()
 			}
-			if call.WorkflowContinuationCount < maxCont {
+
+			// EndTurn has a hard cap of 3 continuations: the model
+			// believes the task is done, so we only nudge it a few
+			// times to double-check before accepting the decision.
+			const endTurnMaxCont = 3
+			isEndTurn := fr == message.FinishReasonEndTurn
+			canContinue := false
+			if isEndTurn {
+				canContinue = call.WorkflowEndTurnCount < endTurnMaxCont
+			} else {
+				canContinue = call.WorkflowContinuationCount < maxCont
+			}
+
+			if canContinue {
 				continuationCall := call
 				switch fr {
+				case message.FinishReasonEndTurn:
+					continuationCall.Prompt = "Review the original task carefully. If ANY steps were skipped, summarized, or deferred (including steps described as skipped \"for brevity\" or \"due to time\"), go back and complete them now. If every step is truly done, confirm completion. Do not repeat already-completed work."
+					continuationCall.WorkflowEndTurnCount = call.WorkflowEndTurnCount + 1
 				case message.FinishReasonUnknown:
 					continuationCall.Prompt = "The previous response was interrupted due to a transient error. Please continue the task from where you left off. Do not repeat completed work."
 				case message.FinishReasonToolUse:
@@ -867,7 +885,7 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 					// can adjust its approach.
 					continuationCall.Prompt = "The previous response was interrupted because a safety limit was reached (possible loop detection or context window limit). Please continue the task from where you left off. If you were polling a background job, consider waiting longer between checks. Do not repeat completed work."
 				default:
-					continuationCall.Prompt = "If the task described above is not yet fully complete, continue now. Do not repeat completed work."
+					continuationCall.Prompt = "Your output was truncated. Continue the task from where you left off. Do not repeat completed work."
 				}
 				continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
 				existing, _ := a.messageQueue.Get(call.SessionID)
@@ -876,15 +894,21 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 				}
 				existing = append(existing, continuationCall)
 				a.messageQueue.Set(call.SessionID, existing)
+				effectiveMax := maxCont
+				if isEndTurn {
+					effectiveMax = endTurnMaxCont
+				}
 				slog.Info("Workflow continuation queued",
 					"session", call.SessionID,
 					"count", continuationCall.WorkflowContinuationCount,
-					"max", maxCont,
+					"end_turn_count", continuationCall.WorkflowEndTurnCount,
+					"max", effectiveMax,
 					"reason", fr)
 			} else {
 				slog.Warn("Workflow continuation limit reached",
 					"session", call.SessionID,
 					"count", call.WorkflowContinuationCount,
+					"end_turn_count", call.WorkflowEndTurnCount,
 					"max", maxCont,
 					"finish_reason", fr)
 			}
