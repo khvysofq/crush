@@ -48,6 +48,12 @@ import (
 // RunOptions configures a single run (e.g. workflow mode). Nil means default (coder, no workflow).
 type RunOptions struct {
 	WorkflowMode bool
+
+	// Engine mode fields: set by the workflow engine to customize phase execution.
+	EngineMode           bool
+	SystemPromptOverride string
+	AllowedTools         []string
+	EndTurnMaxCont       int
 }
 
 type Coordinator interface {
@@ -199,6 +205,11 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 	if useWorkflow {
 		call.WorkflowMode = true
 		call.WorkflowContinuationCount = 0
+	}
+	if opts != nil && opts.EngineMode {
+		call.SystemPromptOverride = opts.SystemPromptOverride
+		call.AllowedTools = opts.AllowedTools
+		call.EndTurnMaxCont = opts.EndTurnMaxCont
 	}
 	run := func() (*fantasy.AgentResult, error) {
 		return agent.Run(ctx, call)

@@ -1,0 +1,111 @@
+name: agentic-code-assurance
+description: C/C++ 工程自动化 BUG 分析端到端工作流
+
+phases:
+  - id: code_cognition
+    goal: >
+      理解目标 C/C++ 工程的整体架构：识别模块边界、分析模块复杂度、
+      梳理关键数据流路径和所有权模型，产出结构化知识库。
+
+      具体要求：
+      1. 扫描整个工程，识别所有主要模块（目录或逻辑单元）。
+      2. 对每个模块评估复杂度（代码行数、函数数量、外部依赖数）。
+      3. 分析关键数据流路径：数据如何在模块间传递，核心函数调用链。
+      4. 产出整体报告和每个模块的独立报告，包含具体的 file:line 引用。
+      5. 确认工程可编译。
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/codearch/"
+      required_files:
+        - "overall_report.md"
+        - "modules/"
+        - "build_and_tests.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/codearch/overall_report.md"
+      - type: file_exists
+        path: "docs/codearch/modules/"
+        is_directory: true
+        min_children: 3
+      - type: field_present
+        file: "docs/codearch/modules/*.md"
+        fields: ["复杂度评级", "代码特征", "关键数据流路径"]
+      - type: command_succeeds
+        command: "make"
+        description: "工程可编译"
+      - type: judge
+        question: >
+          模块报告是否包含具体的代码位置引用（file:line），
+          而非泛泛的描述？数据流路径是否可追踪？
+        threshold: 0.7
+    max_attempts: 3
+    references:
+      - "workflow/agentic-code-assurance/definitions/complexity_levels.md"
+      - "workflow/agentic-code-assurance/definitions/review_patterns.md"
+
+  - id: risk_assessment
+    goal: >
+      基于代码认知阶段的知识库，对工程中的代码进行安全风险分析。
+
+      具体要求：
+      1. 阅读 docs/codearch/ 中的所有报告，理解工程架构。
+      2. 针对每个复杂度较高的模块，分析潜在的安全风险：
+         缓冲区溢出、整数溢出、空指针解引用、竞态条件、资源泄漏、
+         格式化字符串、未初始化变量等。
+      3. 对每个风险，提供：精确的文件位置 (file:line)、推理依据、
+         已排除的保护机制、需验证的前提假设。
+      4. 输出优先级排序的风险任务列表。
+    depends_on: [code_cognition]
+    input_from:
+      code_cognition: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/risk_tasks/"
+      required_files:
+        - "task_list.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/risk_tasks/task_list.md"
+      - type: min_items
+        file: "docs/risk_tasks/task_list.md"
+        pattern: "^### TASK-"
+        count: 5
+      - type: judge
+        question: >
+          识别的风险是否有真实的代码证据支持？推理依据是否包含
+          具体的追踪路径（从哪个函数开始、经过哪些调用、在哪一步发现问题）？
+          是否存在明显虚构的风险？
+        threshold: 0.7
+    max_attempts: 3
+
+  - id: bug_remediation
+    goal: >
+      对任务列表中的每个高优先级风险，编写验证测试确认 BUG 存在性，
+      对已确认的 BUG 实施修复，运行回归测试确保无新增失败。
+
+      具体要求：
+      1. 阅读 docs/risk_tasks/task_list.md，按优先级排序处理。
+      2. 对每个高优先级任务：
+         a. 编写最小验证测试（或手动验证方案）确认 BUG 是否真实存在。
+         b. 对已确认的 BUG 实施最小化修复。
+         c. 运行回归测试，确保修复不引入新问题。
+      3. 在 remediation_log.md 中记录每个任务的验证结果和修复详情。
+    depends_on: [risk_assessment]
+    input_from:
+      risk_assessment: "docs/risk_tasks/"
+      code_cognition: "docs/codearch/build_and_tests.md"
+    tools: [read, grep, ls, bash, edit, write, glob]
+    output:
+      directory: "docs/remediation/"
+      required_files:
+        - "remediation_log.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/remediation/remediation_log.md"
+      - type: field_present
+        file: "docs/remediation/remediation_log.md"
+        fields: ["验证结果", "验证测试路径"]
+      - type: command_succeeds
+        command: "make test"
+        description: "全量回归测试通过"
+    max_attempts: 3

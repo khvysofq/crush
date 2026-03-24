@@ -37,6 +37,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/update"
 	"github.com/charmbracelet/crush/internal/version"
+	"github.com/charmbracelet/crush/internal/workflow"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/exp/charmtone"
 	"github.com/charmbracelet/x/term"
@@ -484,6 +485,163 @@ func setupSubscriber[T any](
 			}
 		}
 	})
+}
+
+// RunEngine runs a structured workflow engine from a YAML definition file.
+// Each phase executes in an isolated session with programmatic validation
+// and feedback-driven retries.
+func (app *App) RunEngine(ctx context.Context, output io.Writer, yamlPath, largeModel, smallModel string, hideSpinner bool) error {
+	slog.Info("Running in engine mode", "definition", yamlPath)
+
+	if largeModel != "" || smallModel != "" {
+		if err := app.overrideModelsForNonInteractive(ctx, largeModel, smallModel); err != nil {
+			return fmt.Errorf("failed to override models: %w", err)
+		}
+	}
+
+	if err := app.InitCoderAgent(ctx); err != nil {
+		return fmt.Errorf("failed to initialize agent: %w", err)
+	}
+
+	if err := mcp.WaitForInit(ctx); err != nil {
+		return fmt.Errorf("failed to wait for MCP initialization: %w", err)
+	}
+	if err := app.AgentCoordinator.UpdateModels(ctx); err != nil {
+		slog.Warn("Failed to update models", "error", err)
+	}
+
+	def, err := workflow.ParseWorkflow(yamlPath)
+	if err != nil {
+		return fmt.Errorf("failed to parse workflow definition: %w", err)
+	}
+
+	engineEvents := make(chan workflow.EngineEvent, 64)
+	eng := workflow.NewEngine(workflow.EngineOptions{
+		Config:      app.config,
+		Coordinator: app.AgentCoordinator,
+		Sessions:    app.Sessions,
+		Permissions: app.Permissions,
+		WorkingDir:  app.config.WorkingDir(),
+		Logger:      slog.Default(),
+		Events:      engineEvents,
+	})
+
+	type engineResult struct {
+		err error
+	}
+	done := make(chan engineResult, 1)
+	go func() {
+		done <- engineResult{err: eng.Run(ctx, def)}
+	}()
+
+	messageEvents := app.Messages.Subscribe(ctx)
+	messageReadBytes := make(map[string]int)
+	activeSessionIDs := make(map[string]bool)
+
+	stderrTTY := term.IsTerminal(os.Stderr.Fd())
+	progress := !hideSpinner && stderrTTY
+
+	fmt.Fprintf(output, "\n╔══════════════════════════════════════════════════════════════╗\n")
+	fmt.Fprintf(output, "║  Workflow Engine: %-42s║\n", def.Name)
+	fmt.Fprintf(output, "║  Phases: %-51d║\n", len(def.Phases))
+	fmt.Fprintf(output, "╚══════════════════════════════════════════════════════════════╝\n\n")
+
+	defer func() {
+		if progress {
+			_, _ = fmt.Fprintf(os.Stderr, ansi.ResetProgressBar)
+		}
+		_, _ = fmt.Fprintln(output)
+	}()
+
+	for {
+		if progress {
+			_, _ = fmt.Fprintf(os.Stderr, ansi.SetIndeterminateProgressBar)
+		}
+
+		select {
+		case result := <-done:
+			if result.err != nil {
+				if errors.Is(result.err, context.Canceled) {
+					slog.Debug("Engine: workflow cancelled")
+					return nil
+				}
+				fmt.Fprintf(output, "\n\n══ Workflow engine failed: %v\n", result.err)
+				return result.err
+			}
+			fmt.Fprintf(output, "\n\n╔══════════════════════════════════════════════════════════════╗\n")
+			fmt.Fprintf(output, "║  Workflow completed successfully                            ║\n")
+			fmt.Fprintf(output, "╚══════════════════════════════════════════════════════════════╝\n")
+			return nil
+
+		case ev := <-engineEvents:
+			app.printEngineEvent(output, ev, activeSessionIDs)
+
+		case msgEvent := <-messageEvents:
+			msg := msgEvent.Payload
+			if activeSessionIDs[msg.SessionID] && msg.Role == message.Assistant && len(msg.Parts) > 0 {
+				content := msg.Content().String()
+				readBytes := messageReadBytes[msg.ID]
+				if len(content) < readBytes {
+					continue
+				}
+				part := content[readBytes:]
+				if readBytes == 0 {
+					part = strings.TrimLeft(part, " \t")
+				}
+				if strings.TrimSpace(part) != "" {
+					fmt.Fprint(output, part)
+				}
+				messageReadBytes[msg.ID] = len(content)
+			}
+
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// printEngineEvent formats and writes an engine status event to the output.
+func (app *App) printEngineEvent(output io.Writer, ev workflow.EngineEvent, activeSessionIDs map[string]bool) {
+	switch ev.Type {
+	case workflow.EventPhaseStart:
+		if ev.SessionID != "" {
+			activeSessionIDs[ev.SessionID] = true
+		}
+		fmt.Fprintf(output, "\n┌─────────────────────────────────────────────────────────────\n")
+		fmt.Fprintf(output, "│ Phase: %s (attempt %d/%d)\n", ev.PhaseID, ev.Attempt, ev.MaxAttempts)
+		if ev.Message != "" {
+			goal := ev.Message
+			if len(goal) > 76 {
+				goal = goal[:76] + "..."
+			}
+			fmt.Fprintf(output, "│ Goal:  %s\n", goal)
+		}
+		fmt.Fprintf(output, "└─────────────────────────────────────────────────────────────\n\n")
+
+	case workflow.EventPhaseRetry:
+		if ev.SessionID != "" {
+			activeSessionIDs[ev.SessionID] = true
+		}
+		fmt.Fprintf(output, "\n┌─────────────────────────────────────────────────────────────\n")
+		fmt.Fprintf(output, "│ Phase: %s — RETRY (attempt %d/%d)\n", ev.PhaseID, ev.Attempt, ev.MaxAttempts)
+		fmt.Fprintf(output, "└─────────────────────────────────────────────────────────────\n\n")
+
+	case workflow.EventPhasePass:
+		fmt.Fprintf(output, "\n── Phase %s: PASSED (attempt %d) ──\n", ev.PhaseID, ev.Attempt)
+
+	case workflow.EventPhaseFail:
+		fmt.Fprintf(output, "\n── Phase %s: FAILED (attempt %d) ──\n", ev.PhaseID, ev.Attempt)
+		if ev.Message != "" {
+			fmt.Fprintf(output, "   Reason: %s\n", ev.Message)
+		}
+
+	case workflow.EventValidation:
+		fmt.Fprintf(output, "\n── Phase %s: validation (attempt %d) — %d hard, %d soft issues ──\n",
+			ev.PhaseID, ev.Attempt, ev.HardIssues, ev.SoftIssues)
+
+	case workflow.EventWorkflowDone:
+		// Handled in the done channel.
+	}
 }
 
 func (app *App) InitCoderAgent(ctx context.Context) error {

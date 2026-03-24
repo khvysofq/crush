@@ -270,6 +270,17 @@ type Options struct {
 	ToolTimeout              *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
 	RunTimeout               *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
 	WorkflowMaxContinuations *int           `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=200"`
+
+	// Workflow engine settings for structured multi-phase execution.
+	WorkflowEngine *WorkflowEngineOptions `json:"workflow_engine,omitempty" jsonschema:"description=Configuration for the structured workflow engine"`
+}
+
+// WorkflowEngineOptions configures the structured workflow engine that
+// provides phase-isolated execution with programmatic validation.
+type WorkflowEngineOptions struct {
+	MaxPhaseAttempts int    `json:"max_phase_attempts,omitempty" jsonschema:"description=Max retry attempts per phase when validation fails,default=3"`
+	JudgeModel       string `json:"judge_model,omitempty" jsonschema:"description=Model to use for Judge evaluations (defaults to current model)"`
+	EnableJudge      *bool  `json:"enable_judge,omitempty" jsonschema:"description=Enable LLM-as-Judge soft quality checks,default=true"`
 }
 
 type MCPs map[string]MCPConfig
@@ -489,6 +500,33 @@ func (c *Config) GetWorkflowMaxContinuations() int {
 		return *c.Options.WorkflowMaxContinuations
 	}
 	return 200
+}
+
+// GetMaxPhaseAttempts returns the maximum number of retry attempts per
+// workflow engine phase (default 3).
+func (c *Config) GetMaxPhaseAttempts() int {
+	if c != nil && c.Options != nil && c.Options.WorkflowEngine != nil && c.Options.WorkflowEngine.MaxPhaseAttempts > 0 {
+		return c.Options.WorkflowEngine.MaxPhaseAttempts
+	}
+	return 3
+}
+
+// GetJudgeModel returns the configured judge model name, or empty string
+// to use the default model.
+func (c *Config) GetJudgeModel() string {
+	if c != nil && c.Options != nil && c.Options.WorkflowEngine != nil {
+		return c.Options.WorkflowEngine.JudgeModel
+	}
+	return ""
+}
+
+// IsJudgeEnabled returns whether the LLM-as-Judge evaluator is enabled
+// (default true).
+func (c *Config) IsJudgeEnabled() bool {
+	if c != nil && c.Options != nil && c.Options.WorkflowEngine != nil && c.Options.WorkflowEngine.EnableJudge != nil {
+		return *c.Options.WorkflowEngine.EnableJudge
+	}
+	return true
 }
 
 func (c *Config) GetModel(provider, model string) *catwalk.Model {

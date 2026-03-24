@@ -85,6 +85,11 @@ type SessionAgentCall struct {
 	WorkflowMode              bool
 	WorkflowContinuationCount int
 	WorkflowEndTurnCount      int
+
+	// Engine mode fields: set by the workflow engine to customize phase execution.
+	SystemPromptOverride string
+	EndTurnMaxCont       int
+	AllowedTools         []string
 }
 
 type SessionAgent interface {
@@ -214,7 +219,27 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 	// Copy mutable fields under lock to avoid races with SetTools/SetModels.
 	agentTools := a.tools.Copy()
 	largeModel := a.largeModel.Get()
+
 	systemPrompt := a.systemPrompt.Get()
+	if call.SystemPromptOverride != "" {
+		systemPrompt = call.SystemPromptOverride
+	}
+
+	// Filter tools when the engine specifies an allow-list.
+	if len(call.AllowedTools) > 0 {
+		allowed := make(map[string]bool, len(call.AllowedTools))
+		for _, name := range call.AllowedTools {
+			allowed[name] = true
+		}
+		filtered := make([]fantasy.AgentTool, 0, len(agentTools))
+		for _, t := range agentTools {
+			if allowed[t.Info().Name] {
+				filtered = append(filtered, t)
+			}
+		}
+		agentTools = filtered
+	}
+
 	promptPrefix := a.systemPromptPrefix.Get()
 	var instructions strings.Builder
 
@@ -859,14 +884,18 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 				maxCont = a.cfg.GetWorkflowMaxContinuations()
 			}
 
-			// EndTurn has a hard cap of 3 continuations: the model
+			// EndTurn has a default cap of 3 continuations: the model
 			// believes the task is done, so we only nudge it a few
 			// times to double-check before accepting the decision.
-			const endTurnMaxCont = 3
+			// The engine can override this via SessionAgentCall.EndTurnMaxCont.
+			endTurnMax := 3
+			if call.EndTurnMaxCont > 0 {
+				endTurnMax = call.EndTurnMaxCont
+			}
 			isEndTurn := fr == message.FinishReasonEndTurn
 			canContinue := false
 			if isEndTurn {
-				canContinue = call.WorkflowEndTurnCount < endTurnMaxCont
+				canContinue = call.WorkflowEndTurnCount < endTurnMax
 			} else {
 				canContinue = call.WorkflowContinuationCount < maxCont
 			}
@@ -896,7 +925,7 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 				a.messageQueue.Set(call.SessionID, existing)
 				effectiveMax := maxCont
 				if isEndTurn {
-					effectiveMax = endTurnMaxCont
+					effectiveMax = endTurnMax
 				}
 				slog.Info("Workflow continuation queued",
 					"session", call.SessionID,
