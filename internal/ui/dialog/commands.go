@@ -49,12 +49,14 @@ type Commands struct {
 		Close key.Binding
 	}
 
-	sessionID    string
-	hasSession   bool
-	hasTodos     bool
-	hasQueue     bool
-	workflowMode bool
-	selected     CommandType
+	sessionID          string
+	hasSession         bool
+	hasTodos           bool
+	hasQueue           bool
+	workflowMode       bool
+	engineMode         bool
+	engineWorkflowFile string
+	selected           CommandType
 
 	spinner spinner.Model
 	loading bool
@@ -72,17 +74,19 @@ type Commands struct {
 var _ Dialog = (*Commands)(nil)
 
 // NewCommands creates a new commands dialog.
-func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, workflowMode bool, customCommands []commands.CustomCommand, mcpPrompts []commands.MCPPrompt) (*Commands, error) {
+func NewCommands(com *common.Common, sessionID string, hasSession, hasTodos, hasQueue, workflowMode, engineMode bool, engineWorkflowFile string, customCommands []commands.CustomCommand, mcpPrompts []commands.MCPPrompt) (*Commands, error) {
 	c := &Commands{
-		com:            com,
-		selected:       SystemCommands,
-		sessionID:      sessionID,
-		hasSession:     hasSession,
-		hasTodos:       hasTodos,
-		hasQueue:       hasQueue,
-		workflowMode:   workflowMode,
-		customCommands: customCommands,
-		mcpPrompts:     mcpPrompts,
+		com:                com,
+		selected:           SystemCommands,
+		sessionID:          sessionID,
+		hasSession:         hasSession,
+		hasTodos:           hasTodos,
+		hasQueue:           hasQueue,
+		workflowMode:       workflowMode,
+		engineMode:         engineMode,
+		engineWorkflowFile: engineWorkflowFile,
+		customCommands:     customCommands,
+		mcpPrompts:         mcpPrompts,
 	}
 
 	help := help.New()
@@ -463,6 +467,23 @@ func (c *Commands) defaultCommands() []*CommandItem {
 		status = "Disable"
 	}
 	commands = append(commands, NewCommandItem(c.com.Styles, "toggle_workflow_agent", status+" Workflow Agent", "", ActionToggleWorkflowMode{}))
+
+	engineStatus := "Enable"
+	if c.engineMode {
+		engineStatus = "Disable"
+	}
+	engineLabel := engineStatus + " Engine Mode"
+	if c.engineMode && c.engineWorkflowFile != "" {
+		engineLabel += " (" + c.engineWorkflowFile + ")"
+	}
+	commands = append(commands, NewCommandItem(c.com.Styles, "toggle_engine_mode", engineLabel, "", ActionToggleEngineMode{}))
+
+	setWorkflowLabel := "Set Engine Workflow File"
+	if c.engineWorkflowFile != "" {
+		setWorkflowLabel += " (" + c.engineWorkflowFile + ")"
+	}
+	commands = append(commands, NewCommandItem(c.com.Styles, "set_engine_workflow", setWorkflowLabel, "", ActionSetEngineWorkflow{}))
+
 	commands = append(commands,
 		NewCommandItem(c.com.Styles, "toggle_yolo", "Toggle Yolo Mode", "", ActionToggleYoloMode{}),
 		NewCommandItem(c.com.Styles, "toggle_help", "Toggle Help", "ctrl+g", ActionToggleHelp{}),

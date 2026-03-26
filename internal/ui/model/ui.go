@@ -49,6 +49,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
 	"github.com/charmbracelet/crush/internal/version"
+	"github.com/charmbracelet/crush/internal/workflow"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
 	"github.com/charmbracelet/ultraviolet/screen"
@@ -115,6 +116,16 @@ type (
 	sendMessageMsg struct {
 		Content     string
 		Attachments []message.Attachment
+	}
+
+	// engineDoneMsg is sent when the workflow engine finishes.
+	engineDoneMsg struct {
+		err error
+	}
+
+	// engineEventMsg forwards a workflow engine event into the TUI loop.
+	engineEventMsg struct {
+		event workflow.EngineEvent
 	}
 
 	// closeDialogMsg is sent to close the current dialog.
@@ -208,6 +219,20 @@ type UI struct {
 
 	// workflowMode enables workflow agent when sending messages (same as crush run --workflow).
 	workflowMode bool
+
+	// engineMode enables the closed-loop workflow engine when sending messages.
+	engineMode         bool
+	engineWorkflowFile string
+	engineRunning      bool
+	engineSessionIDs   map[string]bool
+
+	// Engine phase tracking for the sidebar status display.
+	engineCurrentPhase     string
+	enginePhaseAttempt     int
+	enginePhaseMaxAttempts int
+	enginePhaseStatus      string // "running", "passed", "failed", "validating", "retrying"
+	engineCompletedPhases  []string
+	engineFailedPhases     []string
 
 	// forceCompactMode tracks whether compact mode is forced by user toggle
 	forceCompactMode bool
@@ -441,6 +466,60 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
 
+	case engineDoneMsg:
+		m.engineRunning = false
+		m.engineSessionIDs = nil
+		m.engineCurrentPhase = ""
+		m.enginePhaseStatus = ""
+		m.enginePhaseAttempt = 0
+		m.enginePhaseMaxAttempts = 0
+		m.engineCompletedPhases = nil
+		m.engineFailedPhases = nil
+		if msg.err != nil {
+			cmds = append(cmds, util.ReportError(msg.err))
+		} else {
+			cmds = append(cmds, util.ReportInfo("Workflow engine completed successfully."))
+		}
+
+	case engineEventMsg:
+		ev := msg.event
+		switch ev.Type {
+		case workflow.EventPhaseStart:
+			if ev.SessionID != "" {
+				if m.engineSessionIDs == nil {
+					m.engineSessionIDs = make(map[string]bool)
+				}
+				m.engineSessionIDs[ev.SessionID] = true
+			}
+			m.engineCurrentPhase = ev.PhaseID
+			m.enginePhaseAttempt = ev.Attempt
+			m.enginePhaseMaxAttempts = ev.MaxAttempts
+			m.enginePhaseStatus = "running"
+			cmds = append(cmds, util.ReportInfo(
+				fmt.Sprintf("Engine: phase %q started (attempt %d)", ev.PhaseID, ev.Attempt)))
+		case workflow.EventPhaseRetry:
+			m.engineCurrentPhase = ev.PhaseID
+			m.enginePhaseAttempt = ev.Attempt
+			m.enginePhaseMaxAttempts = ev.MaxAttempts
+			m.enginePhaseStatus = "retrying"
+			cmds = append(cmds, util.ReportInfo(
+				fmt.Sprintf("Engine: phase %q retry (attempt %d/%d)", ev.PhaseID, ev.Attempt, ev.MaxAttempts)))
+		case workflow.EventPhasePass:
+			m.enginePhaseStatus = "passed"
+			m.engineCompletedPhases = append(m.engineCompletedPhases, ev.PhaseID)
+			cmds = append(cmds, util.ReportInfo(
+				fmt.Sprintf("Engine: phase %q passed", ev.PhaseID)))
+		case workflow.EventPhaseFail:
+			m.enginePhaseStatus = "failed"
+			m.engineFailedPhases = append(m.engineFailedPhases, ev.PhaseID)
+			cmds = append(cmds, util.ReportError(
+				fmt.Errorf("engine: phase %q failed: %s", ev.PhaseID, ev.Message)))
+		case workflow.EventValidation:
+			m.enginePhaseStatus = "validating"
+			cmds = append(cmds, util.ReportWarn(
+				fmt.Sprintf("Engine: validation — %d hard issues, %d soft issues", ev.HardIssues, ev.SoftIssues)))
+		}
+
 	case userCommandsLoadedMsg:
 		m.customCommands = msg.Commands
 		dia := m.dialog.Dialog(dialog.CommandsID)
@@ -494,11 +573,22 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case pubsub.Event[message.Message]:
-		// Check if this is a child session message for an agent tool.
 		if m.session == nil {
 			break
 		}
 		if msg.Payload.SessionID != m.session.ID {
+			// Check if this is an engine phase session.
+			if m.engineRunning && m.engineSessionIDs[msg.Payload.SessionID] {
+				switch msg.Type {
+				case pubsub.CreatedEvent:
+					cmds = append(cmds, m.appendSessionMessage(msg.Payload))
+				case pubsub.UpdatedEvent:
+					cmds = append(cmds, m.updateSessionMessage(msg.Payload))
+				case pubsub.DeletedEvent:
+					m.chat.RemoveMessage(msg.Payload.ID)
+				}
+				break
+			}
 			// This might be a child session message from an agent tool.
 			if cmd := m.handleChildSessionMessage(msg); cmd != nil {
 				cmds = append(cmds, cmd)
@@ -1187,7 +1277,38 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleWorkflowMode:
 		m.workflowMode = !m.workflowMode
+		if m.workflowMode {
+			m.engineMode = false
+		}
 		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionToggleEngineMode:
+		m.engineMode = !m.engineMode
+		if m.engineMode {
+			m.workflowMode = false
+		}
+		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionSetEngineWorkflow:
+		if msg.Path == "" {
+			m.dialog.CloseFrontDialog()
+			argsDialog := dialog.NewArguments(
+				m.com,
+				"Set Engine Workflow File",
+				"Enter the path to a YAML workflow file (relative to working directory or absolute).",
+				[]commands.Argument{
+					{ID: "path", Title: "Workflow YAML Path", Required: true},
+				},
+				msg,
+			)
+			m.dialog.OpenDialog(argsDialog)
+			break
+		}
+		m.engineWorkflowFile = msg.Path
+		if !m.engineMode {
+			m.engineMode = true
+			m.workflowMode = false
+		}
+		m.dialog.CloseFrontDialog()
+		cmds = append(cmds, util.ReportInfo("Engine workflow set: "+msg.Path))
 	case dialog.ActionNewSession:
 		if m.isAgentBusy() {
 			cmds = append(cmds, util.ReportWarn("Agent is busy, please wait before starting a new session..."))
@@ -2736,25 +2857,73 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 	// Capture session ID to avoid race with main goroutine updating m.session.
 	sessionID := m.session.ID
 	workflowMode := m.workflowMode
-	cmds = append(cmds, func() tea.Msg {
-		var runOpts *agent.RunOptions
-		if workflowMode {
-			runOpts = &agent.RunOptions{WorkflowMode: true}
+	engineMode := m.engineMode
+	engineWorkflowFile := m.engineWorkflowFile
+
+	if engineMode {
+		if engineWorkflowFile == "" {
+			return util.ReportInfo("Please set a workflow file first via the commands menu.")
 		}
-		_, err := m.com.App.AgentCoordinator.Run(context.Background(), sessionID, content, runOpts, attachments...)
-		if err != nil {
-			isCancelErr := errors.Is(err, context.Canceled)
-			isPermissionErr := errors.Is(err, permission.ErrorPermissionDenied)
-			if isCancelErr || isPermissionErr {
-				return nil
+		m.engineRunning = true
+		m.engineSessionIDs = make(map[string]bool)
+		m.engineCurrentPhase = ""
+		m.enginePhaseStatus = ""
+		m.enginePhaseAttempt = 0
+		m.enginePhaseMaxAttempts = 0
+		m.engineCompletedPhases = nil
+		m.engineFailedPhases = nil
+
+		events := make(chan workflow.EngineEvent, 16)
+		appEvents := m.com.App.Events()
+
+		go func() {
+			for ev := range events {
+				appEvents <- engineEventMsg{event: ev}
 			}
-			return util.InfoMsg{
-				Type: util.InfoTypeError,
-				Msg:  err.Error(),
+		}()
+
+		cmds = append(cmds, func() tea.Msg {
+			def, err := workflow.ParseWorkflow(engineWorkflowFile)
+			if err != nil {
+				close(events)
+				return engineDoneMsg{err: fmt.Errorf("failed to parse workflow: %w", err)}
 			}
-		}
-		return nil
-	})
+			eng := workflow.NewEngine(workflow.EngineOptions{
+				Config:      m.com.App.Config(),
+				Coordinator: m.com.App.AgentCoordinator,
+				Sessions:    m.com.App.Sessions,
+				Permissions: m.com.App.Permissions,
+				WorkingDir:  m.com.App.Config().WorkingDir(),
+				Events:      events,
+			})
+			err = eng.Run(context.Background(), def)
+			close(events)
+			if err != nil {
+				return engineDoneMsg{err: err}
+			}
+			return engineDoneMsg{}
+		})
+	} else {
+		cmds = append(cmds, func() tea.Msg {
+			var runOpts *agent.RunOptions
+			if workflowMode {
+				runOpts = &agent.RunOptions{WorkflowMode: true}
+			}
+			_, err := m.com.App.AgentCoordinator.Run(context.Background(), sessionID, content, runOpts, attachments...)
+			if err != nil {
+				isCancelErr := errors.Is(err, context.Canceled)
+				isPermissionErr := errors.Is(err, permission.ErrorPermissionDenied)
+				if isCancelErr || isPermissionErr {
+					return nil
+				}
+				return util.InfoMsg{
+					Type: util.InfoTypeError,
+					Msg:  err.Error(),
+				}
+			}
+			return nil
+		})
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -2880,7 +3049,7 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 	hasTodos := hasSession && hasIncompleteTodos(m.session.Todos)
 	hasQueue := m.promptQueue > 0
 
-	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.workflowMode, m.customCommands, m.mcpPrompts)
+	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.workflowMode, m.engineMode, m.engineWorkflowFile, m.customCommands, m.mcpPrompts)
 	if err != nil {
 		return util.ReportError(err)
 	}

@@ -44,14 +44,16 @@ type ActionSelectModel struct {
 
 // Messages for commands
 type (
-	ActionNewSession        struct{}
-	ActionToggleHelp        struct{}
-	ActionToggleCompactMode struct{}
-	ActionToggleThinking    struct{}
-	ActionTogglePills       struct{}
-	ActionExternalEditor    struct{}
-	ActionToggleYoloMode       struct{}
-	ActionToggleWorkflowMode   struct{}
+	ActionNewSession         struct{}
+	ActionToggleHelp         struct{}
+	ActionToggleCompactMode  struct{}
+	ActionToggleThinking     struct{}
+	ActionTogglePills        struct{}
+	ActionExternalEditor     struct{}
+	ActionToggleYoloMode     struct{}
+	ActionToggleWorkflowMode struct{}
+	ActionToggleEngineMode   struct{}
+	ActionSetEngineWorkflow  struct{ Path string }
 	// ActionInitializeProject is a message to initialize a project.
 	ActionInitializeProject struct{}
 	ActionSummarize         struct {

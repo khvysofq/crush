@@ -84,6 +84,17 @@ type SessionAgentCall struct {
 	// Workflow mode: follow user instructions to completion with optional continuation.
 	WorkflowMode              bool
 	WorkflowContinuationCount int
+
+	// EndTurnMaxCont overrides the max continuation count for this
+	// call. Zero means use the default from config.
+	EndTurnMaxCont int
+
+	// SkipContinuation prevents the workflow continuation loop from
+	// firing. When true, the agent returns to the caller after the
+	// first model turn regardless of finish reason. The caller (e.g.
+	// workflow engine) is responsible for deciding whether to retry
+	// via its own validation-feedback loop.
+	SkipContinuation bool
 }
 
 type SessionAgent interface {
@@ -827,66 +838,81 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 	//   - ToolUse: a StopCondition (context window or loop detection)
 	//     fired while the model was still making tool calls. Without
 	//     this the workflow would silently stop mid-task.
+	//
+	// In engine mode (SkipContinuation=true) the continuation loop is
+	// bypassed entirely. The workflow engine has its own
+	// validation-feedback-retry loop that decides whether to retry,
+	// so agent-level "continue now" messages are unnecessary and
+	// would block the engine from running validation.
 	if call.WorkflowMode && currentAssistant != nil {
 		fr := currentAssistant.FinishReason()
-		shouldContinue := fr == message.FinishReasonEndTurn ||
-			fr == message.FinishReasonUnknown ||
-			fr == message.FinishReasonMaxTokens ||
-			fr == message.FinishReasonToolUse
 
-		slog.Info("Workflow continuation check",
-			"session", call.SessionID,
-			"finish_reason", fr,
-			"should_continue", shouldContinue,
-			"continuation_count", call.WorkflowContinuationCount)
+		if call.SkipContinuation {
+			// Engine mode: return immediately so the engine can run
+			// validation and construct precise feedback if needed.
+			slog.Info("Engine mode: skipping continuation, returning to engine for validation",
+				"session", call.SessionID,
+				"finish_reason", fr)
+		} else {
+			shouldContinue := fr == message.FinishReasonEndTurn ||
+				fr == message.FinishReasonUnknown ||
+				fr == message.FinishReasonMaxTokens ||
+				fr == message.FinishReasonToolUse
 
-		// If the stream ended with an unknown reason (e.g. network_error)
-		// and produced no useful content, remove the empty assistant
-		// message so it doesn't pollute the conversation history.
-		if fr == message.FinishReasonUnknown &&
-			currentAssistant.Content().Text == "" &&
-			len(currentAssistant.ToolCalls()) == 0 {
-			slog.Warn("Stream finished with unknown reason, cleaning up empty response",
-				"session", call.SessionID)
-			_ = a.messages.Delete(ctx, currentAssistant.ID)
-		}
+			slog.Info("Workflow continuation check",
+				"session", call.SessionID,
+				"finish_reason", fr,
+				"should_continue", shouldContinue,
+				"continuation_count", call.WorkflowContinuationCount)
 
-		if shouldContinue {
-			maxCont := 3
-			if a.cfg != nil {
-				maxCont = a.cfg.GetWorkflowMaxContinuations()
+			// If the stream ended with an unknown reason (e.g.
+			// network_error) and produced no useful content, remove
+			// the empty assistant message so it doesn't pollute the
+			// conversation history.
+			if fr == message.FinishReasonUnknown &&
+				currentAssistant.Content().Text == "" &&
+				len(currentAssistant.ToolCalls()) == 0 {
+				slog.Warn("Stream finished with unknown reason, cleaning up empty response",
+					"session", call.SessionID)
+				_ = a.messages.Delete(ctx, currentAssistant.ID)
 			}
-			if call.WorkflowContinuationCount < maxCont {
-				continuationCall := call
-				switch fr {
-				case message.FinishReasonUnknown:
-					continuationCall.Prompt = "The previous response was interrupted due to a transient error. Please continue the task from where you left off. Do not repeat completed work."
-				case message.FinishReasonToolUse:
-					// StopCondition fired mid-tool-use (e.g. loop detection
-					// or context window). Tell the model what happened so it
-					// can adjust its approach.
-					continuationCall.Prompt = "The previous response was interrupted because a safety limit was reached (possible loop detection or context window limit). Please continue the task from where you left off. If you were polling a background job, consider waiting longer between checks. Do not repeat completed work."
-				default:
-					continuationCall.Prompt = "If the task described above is not yet fully complete, continue now. Do not repeat completed work."
+
+			if shouldContinue {
+				maxCont := 3
+				if call.EndTurnMaxCont > 0 {
+					maxCont = call.EndTurnMaxCont
+				} else if a.cfg != nil {
+					maxCont = a.cfg.GetWorkflowMaxContinuations()
 				}
-				continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
-				existing, _ := a.messageQueue.Get(call.SessionID)
-				if existing == nil {
-					existing = []SessionAgentCall{}
+				if call.WorkflowContinuationCount < maxCont {
+					continuationCall := call
+					switch fr {
+					case message.FinishReasonUnknown:
+						continuationCall.Prompt = "The previous response was interrupted due to a transient error. Please continue the task from where you left off. Do not repeat completed work."
+					case message.FinishReasonToolUse:
+						continuationCall.Prompt = "The previous response was interrupted because a safety limit was reached (possible loop detection or context window limit). Please continue the task from where you left off. If you were polling a background job, consider waiting longer between checks. Do not repeat completed work."
+					default:
+						continuationCall.Prompt = "If the task described above is not yet fully complete, continue now. Do not repeat completed work."
+					}
+					continuationCall.WorkflowContinuationCount = call.WorkflowContinuationCount + 1
+					existing, _ := a.messageQueue.Get(call.SessionID)
+					if existing == nil {
+						existing = []SessionAgentCall{}
+					}
+					existing = append(existing, continuationCall)
+					a.messageQueue.Set(call.SessionID, existing)
+					slog.Info("Workflow continuation queued",
+						"session", call.SessionID,
+						"count", continuationCall.WorkflowContinuationCount,
+						"max", maxCont,
+						"reason", fr)
+				} else {
+					slog.Warn("Workflow continuation limit reached",
+						"session", call.SessionID,
+						"count", call.WorkflowContinuationCount,
+						"max", maxCont,
+						"finish_reason", fr)
 				}
-				existing = append(existing, continuationCall)
-				a.messageQueue.Set(call.SessionID, existing)
-				slog.Info("Workflow continuation queued",
-					"session", call.SessionID,
-					"count", continuationCall.WorkflowContinuationCount,
-					"max", maxCont,
-					"reason", fr)
-			} else {
-				slog.Warn("Workflow continuation limit reached",
-					"session", call.SessionID,
-					"count", call.WorkflowContinuationCount,
-					"max", maxCont,
-					"finish_reason", fr)
 			}
 		}
 	}

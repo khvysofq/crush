@@ -3,10 +3,12 @@ package model
 import (
 	"cmp"
 	"fmt"
+	"strings"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/ui/logo"
+	"github.com/charmbracelet/crush/internal/ui/styles"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/ultraviolet/layout"
 	"golang.org/x/text/cases"
@@ -101,6 +103,72 @@ func getDynamicHeightLimits(availableHeight int) (maxFiles, maxLSPs, maxMCPs int
 	return maxFiles, maxLSPs, maxMCPs
 }
 
+// engineInfo renders the engine status section for the sidebar, showing
+// the current phase, its status, and completed/failed phase history.
+func (m *UI) engineInfo(width int) string {
+	if !m.engineRunning {
+		return ""
+	}
+
+	t := m.com.Styles
+	title := t.ResourceGroupTitle.Render("Engine")
+	title = common.Section(t, title, width)
+
+	var lines []string
+
+	if m.engineCurrentPhase != "" {
+		icon := statusIcon(t, m.enginePhaseStatus)
+		phase := m.engineCurrentPhase
+		detail := ""
+		if m.enginePhaseMaxAttempts > 0 {
+			detail = fmt.Sprintf(" (%d/%d)", m.enginePhaseAttempt, m.enginePhaseMaxAttempts)
+		}
+		lines = append(lines, fmt.Sprintf("%s %s%s %s",
+			icon, t.ResourceStatus.Render(phase), detail,
+			t.ResourceAdditionalText.Render(m.enginePhaseStatus)))
+	}
+
+	for _, p := range m.engineCompletedPhases {
+		if p == m.engineCurrentPhase {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%s %s",
+			t.ResourceOnlineIcon.String(),
+			t.ResourceAdditionalText.Render(p)))
+	}
+	for _, p := range m.engineFailedPhases {
+		if p == m.engineCurrentPhase {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("%s %s",
+			t.ResourceErrorIcon.String(),
+			t.ResourceAdditionalText.Render(p)))
+	}
+
+	if len(lines) == 0 {
+		lines = append(lines, t.ResourceAdditionalText.Render("Starting…"))
+	}
+
+	list := strings.Join(lines, "\n")
+	return lipgloss.NewStyle().Width(width).Render(fmt.Sprintf("%s\n\n%s", title, list))
+}
+
+// statusIcon returns the appropriate icon style for an engine phase status.
+func statusIcon(t *styles.Styles, status string) string {
+	switch status {
+	case "passed":
+		return t.ResourceOnlineIcon.String()
+	case "failed":
+		return t.ResourceErrorIcon.String()
+	case "running", "retrying":
+		return t.ResourceBusyIcon.String()
+	case "validating":
+		return t.ResourceBusyIcon.String()
+	default:
+		return t.ResourceOfflineIcon.String()
+	}
+}
+
 // sidebar renders the chat sidebar containing session title, working
 // directory, model info, file list, LSP status, and MCP status.
 func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
@@ -143,6 +211,16 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	mcpSection := m.mcpInfo(width, maxMCPs, true)
 	filesSection := m.filesInfo(m.com.Config().WorkingDir(), width, maxFiles, true)
 
+	sections := []string{sidebarHeader}
+	if engineSection := m.engineInfo(width); engineSection != "" {
+		sections = append(sections, engineSection, "")
+	}
+	sections = append(sections,
+		filesSection, "",
+		lspSection, "",
+		mcpSection,
+	)
+
 	uv.NewStyledString(
 		lipgloss.NewStyle().
 			MaxWidth(width).
@@ -150,12 +228,7 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 			Render(
 				lipgloss.JoinVertical(
 					lipgloss.Left,
-					sidebarHeader,
-					filesSection,
-					"",
-					lspSection,
-					"",
-					mcpSection,
+					sections...,
 				),
 			),
 	).Draw(scr, area)

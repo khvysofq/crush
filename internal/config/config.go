@@ -270,6 +270,8 @@ type Options struct {
 	ToolTimeout              *time.Duration `json:"tool_timeout,omitempty" jsonschema:"description=Per built-in tool call timeout,default=10m"`
 	RunTimeout               *time.Duration `json:"run_timeout,omitempty" jsonschema:"description=Overall run deadline; 0 means disabled,default=0"`
 	WorkflowMaxContinuations *int           `json:"workflow_max_continuations,omitempty" jsonschema:"description=Max continuation rounds in workflow mode,default=200"`
+	EngineMaxAttempts        *int           `json:"engine_max_attempts,omitempty" jsonschema:"description=Default max retry attempts per phase in engine mode,default=3"`
+	EngineJudgeEnabled       *bool          `json:"engine_judge_enabled,omitempty" jsonschema:"description=Enable LLM Judge evaluation in engine mode,default=true"`
 }
 
 type MCPs map[string]MCPConfig
@@ -489,6 +491,24 @@ func (c *Config) GetWorkflowMaxContinuations() int {
 		return *c.Options.WorkflowMaxContinuations
 	}
 	return 200
+}
+
+// GetMaxPhaseAttempts returns the default max retry attempts per phase
+// in engine mode (default 3).
+func (c *Config) GetMaxPhaseAttempts() int {
+	if c != nil && c.Options != nil && c.Options.EngineMaxAttempts != nil && *c.Options.EngineMaxAttempts > 0 {
+		return *c.Options.EngineMaxAttempts
+	}
+	return 3
+}
+
+// IsJudgeEnabled returns whether LLM Judge evaluation is enabled in
+// engine mode (default true).
+func (c *Config) IsJudgeEnabled() bool {
+	if c != nil && c.Options != nil && c.Options.EngineJudgeEnabled != nil {
+		return *c.Options.EngineJudgeEnabled
+	}
+	return true
 }
 
 func (c *Config) GetModel(provider, model string) *catwalk.Model {

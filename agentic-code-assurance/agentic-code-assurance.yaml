@@ -1,0 +1,404 @@
+name: agentic-code-assurance
+description: >
+  C/C++ 工程端到端自动化 BUG 分析工作流。通过六个闭环阶段——工程元数据采集、
+  模块迭代识别与评级、深度分析与编译门禁、报告汇总、风险评估、BUG 确认与修复——
+  对目标工程进行系统化的代码认知、风险识别与缺陷修复。
+
+phases:
+  # ── Stage 1: 代码认知 ──────────────────────────────────────────────
+
+  - id: metadata
+    goal: >
+      采集目标 C/C++ 工程的客观元数据，为后续所有分析阶段建立数据基础。
+      这是一个纯机械化采集阶段，禁止任何主观分析或解读。
+
+      详细参考 agentic-code-assurance/1-code-cognition/methodology.md「Section 1: 元数据采集」。
+
+      具体执行步骤：
+      1. 扫描工程前三层目录结构（排除隐藏目录）。
+      2. 提取所有构建目标（add_library / add_executable / add_test 等）。
+      3. 按顶层源码目录统计 C/C++ 代码行数，若有 cloc 则用 cloc。
+      4. 提取所有命名空间声明并去重排序。
+      5. 扫描已有文档文件（README、*.md、AGENTS.md 等）。
+      6. 识别测试目录结构与测试框架（gtest/Catch2 等）。
+      7. 基于工程总有效代码行数 T 计算自适应复杂度阈值：
+         地板阈值_高 = max(T*15%, 3000)，拆分评估阈值 = max(T*8%, 1500)，
+         逐目录论证阈值 = max(T*25%, 8000)。
+      8. 使用 templates/engineering_metadata.md 模板生成报告。
+
+      所有数据均来自 shell 命令直接输出，不做任何模型解读。
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/codearch/"
+      required_files:
+        - "engineering_metadata.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/codearch/engineering_metadata.md"
+      - type: field_present
+        file: "docs/codearch/engineering_metadata.md"
+        fields:
+          - "目录结构"
+          - "构建 Target"
+          - "代码行数"
+          - "命名空间"
+          - "文档清单"
+          - "测试目录"
+          - "复杂度阈值配置"
+    max_attempts: 2
+    references:
+      - "agentic-code-assurance/1-code-cognition/methodology.md"
+      - "agentic-code-assurance/1-code-cognition/templates/engineering_metadata.md"
+
+  - id: module_iteration
+    goal: >
+      执行模块识别 → 复杂度评级 → 收敛评估的迭代循环，直到所有模块划分收敛。
+      此阶段对应 P1/P2/P3 的迭代循环，允许最多 3 轮内部迭代。
+
+      详细参考 agentic-code-assurance/1-code-cognition/methodology.md「Section 2: 模块迭代协议」。
+
+      **P1 — 模块识别与 L1 报告生成**：
+      1. 基于 engineering_metadata 数据，从构建目标、目录结构、命名空间三个维度
+         识别候选模块。对每个候选执行语义验证（内聚度、合并/拆分判断）。
+      2. 为每个确认的模块在 docs/codearch/modules/ 下创建 L1 报告
+         （使用 templates/module-report-L1.md 模板），填写：名称、路径、代码指标、
+         职责描述、依赖概览。留空复杂度评级和拆分说明。
+      3. 更新总体报告模块索引。
+
+      **P2 — 证据驱动复杂度评级**：
+      对每个模块执行 6 个维度的结构化推理评级：
+      a) 代码规模复杂度（引用行数、类数量）
+      b) 依赖交互复杂度（依赖数、交互模式）
+      c) 并发复杂度（mutex/线程、锁协调）
+      d) 认知复杂度（核心概念数量：≤3→低，4-6→中，7-10→高，>10→极高）
+      e) 可拆分性评估（独立职责/数据流/并发区域）
+      f) 复杂度密度（并发密度、接口密度、外部依赖广度、体量占比）
+      执行地板检查：代码行数超过地板阈值_高且评级<高 → 必须提升。
+      密度高信号≥3且评级<高 → 必须提升。
+      极高模块必须填写拆分说明（待拆/不拆）。P2 禁写「已拆」。
+      生成 Mermaid 模块依赖关系图。
+
+      **P3 — 收敛评估**：
+      1. 运行自动化门禁脚本：地板规则合规性 + 已拆报告存在性检查。
+      2. 逐模块检查收敛状态（拆分状态是否已闭合）。
+      3. 评级交叉验证（反偷懒检查）。
+      4. 粒度一致性检查（同层级 5 倍差异标记）。
+      5. 索引一致性检查。
+
+      **迭代控制**：若 P3 判定未收敛，回到 P1 处理再入列表中的模块重新识别/拆分，
+      然后 P2 重新评级，P3 重新评估。最多 3 轮迭代。若达到 3 轮上限，强制收敛。
+    depends_on: [metadata]
+    input_from:
+      metadata: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/codearch/"
+      required_files:
+        - "modules/"
+        - "overall_report.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/codearch/modules/"
+        is_directory: true
+        min_children: 3
+      - type: field_present
+        file: "docs/codearch/modules/*.md"
+        fields:
+          - "复杂度评级"
+          - "维度 a"
+          - "维度 b"
+          - "维度 c"
+          - "维度 d"
+      - type: file_exists
+        path: "docs/codearch/overall_report.md"
+      - type: judge
+        question: >
+          模块报告中的复杂度评级是否有充分的客观证据支撑（代码行数、依赖数、锁数量等）？
+          评级过程是否经过了 6 个维度的结构化推理（而非直接给出结论）？
+          高复杂度模块是否都有拆分说明？评级是否存在系统性偷懒（大量模块被评为低/中）？
+        threshold: 0.7
+    max_attempts: 4
+    references:
+      - "agentic-code-assurance/1-code-cognition/methodology.md"
+      - "agentic-code-assurance/1-code-cognition/definitions/complexity_levels.md"
+      - "agentic-code-assurance/1-code-cognition/definitions/objective_metrics.md"
+      - "agentic-code-assurance/1-code-cognition/definitions/convergence_criteria.md"
+      - "agentic-code-assurance/1-code-cognition/templates/module-report-L1.md"
+
+  - id: deep_analysis
+    goal: >
+      为所有模块执行完整深度分析，将 L1 报告升级为 L2 报告，并验证工程编译与测试环境。
+      此阶段对应 P4（深度分析）和 P5（编译门禁），是硬性门禁阶段。
+
+      详细参考 1-code-cognition/methodology.md「Section 3: 深度分析与编译门禁」。
+
+      **P4 — L1→L2 深度分析**（每模块执行以下 10 项任务）：
+      0. 运行拆分状态与评级完整性预检（安全网），若有 BLOCK 须返回模块迭代阶段。
+      1. 关键设计要点：识别 3-5 个（入口函数/类、核心数据结构、并发假设、错误策略、扩展点）。
+      2. 代码特征扫描：内存管理、并发模型、I/O、外部数据处理、错误处理。
+      3. 关键代码位置索引：主入口点、外部数据入口、错误/异常路径（含 file:line）。
+      4. 关键数据流路径分析：追踪数据从入口到出口的流转，标记所有权转移点。
+      5. 生命周期与所有权模型（手动内存管理模块）。
+      6. 并发不变量提取（多线程模块）：受保护数据、保护机制、锁获取顺序。
+      7. 模块关系结构化（串行）：上游/下游依赖表格，识别枢纽模块。
+      8. 信息来源与使用示例。
+      9. 父模块子模块索引（仅已拆分模块）。
+      10. 升级标记：L1→L2，更新技术特征统计。
+
+      **P5 — 编译与测试环境验证（硬性门禁）**：
+      1. 梳理编译系统（CMake/Bazel/Make），记录常用构建命令。
+      2. 判断单元测试体系（gtest/Catch2 等），记录位置与约定。
+      3. 文档化测试运行方式（可直接复制执行的命令）。
+      4. 实际执行构建命令，记录 exit code。构建失败 → 中止工作流。
+      5. 实际运行测试套件，记录结果。测试不可运行 → 中止工作流。
+      6. 将验证状态写入 build_and_tests.md。
+
+      编译门禁为硬性门禁：若构建或测试失败，整个工作流将被中止，
+      需要用户配置好编译环境后重新执行。
+    depends_on: [module_iteration]
+    input_from:
+      module_iteration: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/codearch/"
+      required_files:
+        - "modules/"
+        - "build_and_tests.md"
+    acceptance:
+      - type: field_present
+        file: "docs/codearch/modules/*.md"
+        fields:
+          - "报告层级: L2"
+          - "关键设计要点"
+          - "代码特征"
+          - "关键代码位置索引"
+          - "关键数据流路径"
+      - type: file_exists
+        path: "docs/codearch/build_and_tests.md"
+      - type: field_present
+        file: "docs/codearch/build_and_tests.md"
+        fields:
+          - "环境验证状态"
+          - "构建成功"
+          - "测试可运行"
+      - type: command_succeeds
+        command: "grep -q 'true' docs/codearch/build_and_tests.md"
+        description: "编译门禁已通过（build_and_tests.md 含 true 标记）"
+      - type: judge
+        question: >
+          L2 模块报告是否包含具体的代码位置引用（file:line）？
+          数据流路径是否可追踪（有起点、经过、终点）？
+          代码特征扫描是否基于实际的 grep/shell 命令结果？
+          是否存在未填写的 L2 必填章节？
+        threshold: 0.7
+    max_attempts: 3
+    references:
+      - "agentic-code-assurance/1-code-cognition/methodology.md"
+      - "agentic-code-assurance/1-code-cognition/definitions/output_structure.md"
+      - "agentic-code-assurance/1-code-cognition/definitions/validation_levels.md"
+      - "agentic-code-assurance/1-code-cognition/templates/module-report-L2.md"
+
+  - id: assembly
+    goal: >
+      汇总总体报告，确认所有报告引用正确，完成代码认知阶段的最终产出。
+
+      详细参考 agentic-code-assurance/1-code-cognition/methodology.md「Section 4: 报告汇总」。
+
+      具体执行步骤：
+      1. 确保 overall_report.md 包含全部必填章节（工程概览、技术特征概览、
+         模块索引、构建与测试摘要、信息来源汇总），使用 templates/overall-report.md 模板。
+      2. 验证模块索引完整性：含状态列（叶子/已拆分）、↳ 缩进、Mermaid 依赖图、
+         枢纽模块 [HUB] 标注、跨模块关系摘要。
+      3. 引用校验：遍历 overall_report.md 中所有 modules/*.md 链接，
+         验证目标文件存在。断裂链接必须修正。
+      4. L2 报告完整性抽查：随机抽查 2-5 份模块报告，确认包含所有 L2 必填章节
+         （职责、边界、依赖、评级、设计要点、代码特征、位置索引、数据流、模块关系）。
+      5. 技术特征统计：核对总体报告的技术特征统计表格与各模块代码特征一致。
+    depends_on: [deep_analysis]
+    input_from:
+      deep_analysis: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/codearch/"
+      required_files:
+        - "overall_report.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/codearch/overall_report.md"
+      - type: field_present
+        file: "docs/codearch/overall_report.md"
+        fields:
+          - "工程概览"
+          - "模块索引"
+          - "模块依赖图"
+          - "技术特征"
+      - type: references_valid
+        file: "docs/codearch/overall_report.md"
+        pattern: "modules/[^)]+\\.md"
+      - type: judge
+        question: >
+          总体报告是否包含完整的模块索引（含状态列和层次缩进）？
+          模块依赖图是否为 Mermaid 格式且含依赖类型标注？
+          抽查的 L2 报告是否均包含必填章节？
+          技术特征统计是否与模块报告一致？
+        threshold: 0.7
+    max_attempts: 2
+    references:
+      - "agentic-code-assurance/1-code-cognition/methodology.md"
+      - "agentic-code-assurance/1-code-cognition/definitions/output_structure.md"
+      - "agentic-code-assurance/1-code-cognition/templates/overall-report.md"
+      - "agentic-code-assurance/1-code-cognition/templates/module_index.md"
+
+  # ── Stage 2: 风险评估 ──────────────────────────────────────────────
+
+  - id: risk_assessment
+    goal: >
+      基于代码认知阶段的完整知识库，对工程进行系统化的安全风险分析，
+      产出优先级排序的疑似 BUG 任务列表。
+
+      详细参考 agentic-code-assurance/2-risk-assessment/methodology.md。
+
+      此阶段包含三个子步骤，在一次执行中完成：
+
+      **步骤 1 — 范围与策略**：
+      1. 仅加载 overall_report.md（最小上下文原则），理解工程概览、模块列表、
+         技术特征统计。注意模块列表中的状态列：叶子可直接分析，已拆分须查看子模块。
+      2. 根据模块复杂度与技术特征选择分析范围（优先高复杂度/高风险特征模块）。
+      3. 根据 definitions/risk_types.md 确定风险维度与优先级。
+      4. 将选定范围写入 docs/risk_tasks/scope.md。
+
+      **步骤 2 — 深度审查**：
+      1. 按模块或风险维度分批，每批仅加载当前批对应的模块报告（最小上下文）。
+      2. 根据模块复杂度确定审查深度：极高→L3逐路径追踪，高→L2关键路径追踪，
+         中→L1模式扫描+抽样，低→L0模式扫描。
+      3. 加载 definitions/review_patterns.md 中对应的审查模式，沿数据流路径
+         追踪代码（而非仅 grep 关键词），验证所有权语义、并发安全。
+      4. 对高复杂度模块间的交互边界执行跨模块审查：所有权转移、错误传播、
+         线程上下文一致性、回调跨越模块边界场景。
+      5. 每条疑似 BUG 按 definitions/task_output_structure.md 记录所有必填字段：
+         位置(file:line)、简要描述、风险类型、影响等级、关联模块、审查模式编号、
+         推理依据（追踪起点→路径→问题点）、已排除的保护机制、需验证的前提假设。
+      6. 若模块报告信息不足导致推理受阻，在 knowledge_gap 字段记录缺失信息。
+
+      **步骤 3 — 汇总与产出**：
+      1. 合并去重所有任务条目。
+      2. 补全缺失的必填字段，风险类型取值与 risk_types.md 一致。
+      3. 使用 templates/task_list.md 模板输出最终任务列表。
+      4. 按影响等级排序：Critical > High > Medium > Low。
+
+      **迭代说明**：若分析范围较大，可在步骤 2 中分多批执行，每批聚焦不同的
+      模块子集或风险维度，逐步积累任务条目。确保最终产出覆盖所有选定范围。
+    depends_on: [assembly]
+    input_from:
+      assembly: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/risk_tasks/"
+      required_files:
+        - "task_list.md"
+        - "scope.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/risk_tasks/task_list.md"
+      - type: file_exists
+        path: "docs/risk_tasks/scope.md"
+      - type: min_items
+        file: "docs/risk_tasks/task_list.md"
+        pattern: "^### TASK-"
+        count: 5
+      - type: field_present
+        file: "docs/risk_tasks/task_list.md"
+        fields:
+          - "位置"
+          - "风险类型"
+          - "影响等级"
+          - "推理依据"
+          - "已排除的保护机制"
+          - "需验证的前提假设"
+      - type: judge
+        question: >
+          识别的风险是否有真实的代码证据支持（含 file:line 引用）？
+          推理依据是否包含具体的追踪路径（从哪个函数开始、经过哪些调用、
+          在哪一步发现问题），而非泛泛描述？
+          是否按审查深度等级对高复杂度模块进行了路径追踪（而非仅关键词扫描）？
+          是否存在明显虚构的风险条目？
+        threshold: 0.7
+    max_attempts: 3
+    references:
+      - "agentic-code-assurance/2-risk-assessment/methodology.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/risk_types.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md"
+      - "agentic-code-assurance/2-risk-assessment/templates/task_list.md"
+
+  # ── Stage 3: BUG 修复 ──────────────────────────────────────────────
+
+  - id: bug_remediation
+    goal: >
+      对任务列表中的疑似 BUG 执行验证→修复→回归的完整循环，
+      产出结构化的修复日志。
+
+      详细参考 3-bug-remediation/methodology.md。
+
+      此阶段包含三个子步骤，在一次执行中完成：
+
+      **步骤 1 — 验证存在性**：
+      对 task_list.md 中的每条任务（按影响等级从高到低排序）：
+      1. 根据「位置」定位代码，根据「关联模块」按需加载模块报告。
+      2. 阅读「推理依据」理解阶段二的分析路径，阅读「已排除的保护机制」
+         避免重复检查已排除的内容。
+      3. 根据「需验证的前提假设」「建议验证方式」「复现思路」设计最小验证测试。
+      4. 测试遵循工程现有测试框架约定，放入 test/verification/ 目录。
+      5. 编译并运行测试，判定：已确认（触发 BUG）/ 未复现 / 暂缓（结构性无法测试）。
+      6. 将结果写入 docs/remediation/remediation_log.md。
+      7. 若验证过程中发现模块报告信息不足，在 knowledge_gap 字段记录。
+
+      **步骤 2 — 实施修复**：
+      对每条已确认任务执行修复-验证循环：
+      a. 定位并修复代码（直接修改源码，当前分支）。
+      b. 运行该任务的验证测试 → 修复后应 PASS。
+      c. 运行全量回归测试 → 无新增失败。
+      d. 若失败则迭代调整修复方案。
+      e. 更新 remediation_log（修复描述、前后测试结果、变更文件列表）。
+      若无已确认任务，在 log 中注明即可。
+
+      **步骤 3 — 回归与归档**：
+      1. 运行最终全量回归测试。
+      2. 测试归档：已确认已修复 → 移入正式测试目录（永久回归守护）。
+         未复现 → 保留在 test/verification/。暂缓 → 保留并标注 DEFERRED。
+      3. 汇总定稿 remediation_log.md：头部含范围、日期、最终回归结果、
+         已修复/未复现/暂缓数量汇总。
+      4. 使用 templates/remediation_log.md 模板输出最终日志。
+    depends_on: [risk_assessment]
+    input_from:
+      risk_assessment: "docs/risk_tasks/"
+      assembly: "docs/codearch/build_and_tests.md"
+    tools: [read, grep, ls, bash, edit, write, glob]
+    output:
+      directory: "docs/remediation/"
+      required_files:
+        - "remediation_log.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/remediation/remediation_log.md"
+      - type: field_present
+        file: "docs/remediation/remediation_log.md"
+        fields:
+          - "验证结果"
+          - "验证测试路径"
+          - "测试归档状态"
+      - type: command_succeeds
+        command: "grep -cE '已确认|未复现|暂缓' docs/remediation/remediation_log.md | xargs test 0 -lt"
+        description: "remediation_log 含至少一条验证结果"
+      - type: judge
+        question: >
+          验证测试是否针对「需验证的前提假设」设计（而非泛泛的功能测试）？
+          已确认的 BUG 修复后是否有回归测试通过的证据？
+          remediation_log 是否包含完整的修复前后对比信息？
+        threshold: 0.7
+    max_attempts: 3
+    references:
+      - "agentic-code-assurance/3-bug-remediation/methodology.md"
+      - "agentic-code-assurance/3-bug-remediation/definitions/remediation_output_structure.md"
+      - "agentic-code-assurance/3-bug-remediation/templates/remediation_log.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md"

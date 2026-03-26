@@ -48,6 +48,32 @@ import (
 // RunOptions configures a single run (e.g. workflow mode). Nil means default (coder, no workflow).
 type RunOptions struct {
 	WorkflowMode bool
+
+	// EngineMode selects the engine agent for workflow-engine phase
+	// execution. When true, the coordinator uses a dedicated agent
+	// instance that can have its system prompt overridden per-phase.
+	EngineMode bool
+
+	// SystemPromptOverride replaces the agent's system prompt for this
+	// run only. Used by the workflow engine to inject phase-specific
+	// instructions.
+	SystemPromptOverride string
+
+	// AllowedTools lists tool names the phase is expected to use. This
+	// is currently informational; tool filtering happens at agent build
+	// time.
+	AllowedTools []string
+
+	// EndTurnMaxCont overrides the max continuation count for this run.
+	// Zero means use the default from config.
+	EndTurnMaxCont int
+
+	// SkipContinuation disables the workflow continuation loop. When
+	// true the agent returns to the caller after the first model turn
+	// regardless of finish reason. Used by the workflow engine which
+	// has its own validation-feedback-retry loop and does not need the
+	// agent-level "continue now" mechanism.
+	SkipContinuation bool
 }
 
 type Coordinator interface {
@@ -77,6 +103,7 @@ type coordinator struct {
 
 	currentAgent  SessionAgent
 	workflowAgent SessionAgent
+	engineAgent   SessionAgent
 	agents        map[string]SessionAgent
 
 	readyWg  errgroup.Group
@@ -134,6 +161,17 @@ func NewCoordinator(
 	c.workflowAgent = workflowAgent
 	c.agents["workflow"] = workflowAgent
 
+	engineP, err := prompt.NewPrompt("engine", "You are executing a workflow phase.")
+	if err != nil {
+		return nil, err
+	}
+	engineAgent, err := c.buildAgent(ctx, engineP, agentCfg, false)
+	if err != nil {
+		return nil, err
+	}
+	c.engineAgent = engineAgent
+	c.agents["engine"] = engineAgent
+
 	return c, nil
 }
 
@@ -149,8 +187,14 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 	}
 
 	useWorkflow := opts != nil && opts.WorkflowMode
+	useEngine := opts != nil && opts.EngineMode
 	agent := c.currentAgent
-	if useWorkflow && c.workflowAgent != nil {
+	if useEngine && c.engineAgent != nil {
+		agent = c.engineAgent
+		if opts.SystemPromptOverride != "" {
+			agent.SetSystemPrompt(opts.SystemPromptOverride)
+		}
+	} else if useWorkflow && c.workflowAgent != nil {
 		agent = c.workflowAgent
 	}
 	model := agent.Model()
@@ -196,9 +240,15 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 		FrequencyPenalty: freqPenalty,
 		PresencePenalty:  presPenalty,
 	}
-	if useWorkflow {
+	if useWorkflow || useEngine {
 		call.WorkflowMode = true
 		call.WorkflowContinuationCount = 0
+	}
+	if opts != nil && opts.EndTurnMaxCont > 0 {
+		call.EndTurnMaxCont = opts.EndTurnMaxCont
+	}
+	if opts != nil && opts.SkipContinuation {
+		call.SkipContinuation = true
 	}
 	run := func() (*fantasy.AgentResult, error) {
 		return agent.Run(ctx, call)
@@ -976,22 +1026,58 @@ func isExactoSupported(modelID string) bool {
 
 func (c *coordinator) Cancel(sessionID string) {
 	c.currentAgent.Cancel(sessionID)
+	if c.workflowAgent != nil {
+		c.workflowAgent.Cancel(sessionID)
+	}
+	if c.engineAgent != nil {
+		c.engineAgent.Cancel(sessionID)
+	}
 }
 
 func (c *coordinator) CancelAll() {
 	c.currentAgent.CancelAll()
+	if c.workflowAgent != nil {
+		c.workflowAgent.CancelAll()
+	}
+	if c.engineAgent != nil {
+		c.engineAgent.CancelAll()
+	}
 }
 
 func (c *coordinator) ClearQueue(sessionID string) {
 	c.currentAgent.ClearQueue(sessionID)
+	if c.workflowAgent != nil {
+		c.workflowAgent.ClearQueue(sessionID)
+	}
+	if c.engineAgent != nil {
+		c.engineAgent.ClearQueue(sessionID)
+	}
 }
 
 func (c *coordinator) IsBusy() bool {
-	return c.currentAgent.IsBusy()
+	if c.currentAgent.IsBusy() {
+		return true
+	}
+	if c.workflowAgent != nil && c.workflowAgent.IsBusy() {
+		return true
+	}
+	if c.engineAgent != nil && c.engineAgent.IsBusy() {
+		return true
+	}
+	return false
 }
 
 func (c *coordinator) IsSessionBusy(sessionID string) bool {
-	return c.currentAgent.IsSessionBusy(sessionID)
+	if c.currentAgent.IsSessionBusy(sessionID) {
+		return true
+	}
+	if c.workflowAgent != nil && c.workflowAgent.IsSessionBusy(sessionID) {
+		return true
+	}
+	if c.engineAgent != nil && c.engineAgent.IsSessionBusy(sessionID) {
+		return true
+	}
+	return false
 }
 
 func (c *coordinator) Model() Model {

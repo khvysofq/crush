@@ -30,6 +30,8 @@ Options (also shown by -h/--help):
                       the task is fully complete, with automatic continuation
                       and configurable timeouts/retries (see config options).
                       Use when your prompt describes a full multi-step task.
+  --engine FILE       Engine mode: execute a YAML workflow definition with
+                      phase isolation, validation, and feedback-driven retries.
   -m, --model         Model to use (e.g. 'model' or 'provider/model').
   --small-model       Small model; defaults to the provider default if not set.`,
 	Example: `
@@ -45,6 +47,9 @@ crush run "What is this code doing?" <<< prrr.go
 # Workflow mode: run until the full task is done (with continuation and timeouts)
 crush run --workflow "Complete the steps in docs/workflow/agentic-code-assurance/1-code-cognition/Workflow.md"
 
+# Engine mode: execute a structured YAML workflow with validation
+crush run --engine workflow.yaml "Analyze the project"
+
 # Quiet (hide spinner) or verbose (show logs)
 crush run --quiet "Generate a README for this project"
 crush run --verbose "Generate a README for this project"
@@ -56,6 +61,7 @@ crush run -m gpt-4o "Review the main function"
 		quiet, _ := cmd.Flags().GetBool("quiet")
 		verbose, _ := cmd.Flags().GetBool("verbose")
 		workflow, _ := cmd.Flags().GetBool("workflow")
+		engineFile, _ := cmd.Flags().GetString("engine")
 		largeModel, _ := cmd.Flags().GetString("model")
 		smallModel, _ := cmd.Flags().GetString("small-model")
 
@@ -99,6 +105,10 @@ crush run -m gpt-4o "Review the main function"
 		event.SetNonInteractive(true)
 		event.AppInitialized()
 
+		if engineFile != "" {
+			return app.RunEngine(runCtx, os.Stdout, prompt, engineFile, largeModel, smallModel, quiet || verbose)
+		}
+
 		return app.RunNonInteractive(runCtx, os.Stdout, prompt, largeModel, smallModel, workflow, quiet || verbose)
 	},
 	PostRun: func(cmd *cobra.Command, args []string) {
@@ -110,6 +120,7 @@ func init() {
 	runCmd.Flags().BoolP("quiet", "q", false, "Hide spinner")
 	runCmd.Flags().BoolP("verbose", "v", false, "Show logs")
 	runCmd.Flags().Bool("workflow", false, "Run in workflow mode: follow user instructions to completion with continuation and timeouts")
+	runCmd.Flags().String("engine", "", "Run in engine mode with the specified YAML workflow file")
 	runCmd.Flags().StringP("model", "m", "", "Model to use. Accepts 'model' or 'provider/model' to disambiguate models with the same name across providers")
 	runCmd.Flags().String("small-model", "", "Small model to use. If not provided, uses the default small model for the provider")
 }

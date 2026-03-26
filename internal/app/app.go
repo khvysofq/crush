@@ -37,6 +37,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/update"
 	"github.com/charmbracelet/crush/internal/version"
+	"github.com/charmbracelet/crush/internal/workflow"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/exp/charmtone"
 	"github.com/charmbracelet/x/term"
@@ -141,6 +142,12 @@ func New(ctx context.Context, conn *sql.DB, cfg *config.Config) (*App, error) {
 // Config returns the application configuration.
 func (app *App) Config() *config.Config {
 	return app.config
+}
+
+// Events returns the application event channel for injecting messages
+// into the TUI event loop.
+func (app *App) Events() chan<- tea.Msg {
+	return app.events
 }
 
 // RunNonInteractive runs the application in non-interactive mode with the
@@ -319,6 +326,108 @@ func (app *App) RunNonInteractive(ctx context.Context, output io.Writer, prompt,
 
 		case <-ctx.Done():
 			stopSpinner()
+			return ctx.Err()
+		}
+	}
+}
+
+// RunEngine executes a structured YAML workflow in engine mode with
+// phase isolation, validation, and feedback-driven retries.
+func (app *App) RunEngine(ctx context.Context, output io.Writer, userPrompt, workflowFile, largeModel, smallModel string, hideSpinner bool) error {
+	slog.Info("Running in engine mode", "workflow", workflowFile)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	if largeModel != "" || smallModel != "" {
+		if err := app.overrideModelsForNonInteractive(ctx, largeModel, smallModel); err != nil {
+			return fmt.Errorf("failed to override models: %w", err)
+		}
+	}
+
+	if err := mcp.WaitForInit(ctx); err != nil {
+		return fmt.Errorf("failed to wait for MCP initialization: %w", err)
+	}
+	app.AgentCoordinator.UpdateModels(ctx)
+
+	def, err := workflow.ParseWorkflow(workflowFile)
+	if err != nil {
+		return fmt.Errorf("failed to parse workflow: %w", err)
+	}
+
+	sess, err := app.Sessions.Create(ctx, "Engine: "+def.Name)
+	if err != nil {
+		return fmt.Errorf("failed to create engine session: %w", err)
+	}
+	slog.Info("Created engine session", "session_id", sess.ID, "workflow", def.Name)
+	app.Permissions.AutoApproveSession(sess.ID)
+
+	events := make(chan workflow.EngineEvent, 16)
+	eng := workflow.NewEngine(workflow.EngineOptions{
+		Config:      app.config,
+		Coordinator: app.AgentCoordinator,
+		Sessions:    app.Sessions,
+		Permissions: app.Permissions,
+		WorkingDir:  app.config.WorkingDir(),
+		Events:      events,
+	})
+
+	type result struct {
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		done <- result{err: eng.Run(ctx, def)}
+	}()
+
+	messageEvents := app.Messages.Subscribe(ctx)
+	messageReadBytes := make(map[string]int)
+	activeSessions := map[string]bool{sess.ID: true}
+
+	for {
+		select {
+		case r := <-done:
+			if r.err != nil {
+				fmt.Fprintf(output, "\nEngine failed: %v\n", r.err)
+				return r.err
+			}
+			fmt.Fprintf(output, "\nWorkflow %q completed successfully.\n", def.Name)
+			return nil
+
+		case ev := <-events:
+			switch ev.Type {
+			case workflow.EventPhaseStart:
+				if ev.SessionID != "" {
+					activeSessions[ev.SessionID] = true
+				}
+				fmt.Fprintf(output, "\n--- Phase %q started (attempt %d) ---\n", ev.PhaseID, ev.Attempt)
+			case workflow.EventPhaseRetry:
+				fmt.Fprintf(output, "\n--- Phase %q retry (attempt %d/%d) ---\n", ev.PhaseID, ev.Attempt, ev.MaxAttempts)
+			case workflow.EventPhasePass:
+				fmt.Fprintf(output, "\n--- Phase %q passed (attempt %d) ---\n", ev.PhaseID, ev.Attempt)
+			case workflow.EventPhaseFail:
+				fmt.Fprintf(output, "\n--- Phase %q FAILED: %s ---\n", ev.PhaseID, ev.Message)
+			case workflow.EventValidation:
+				fmt.Fprintf(output, "    Validation: %d hard issues, %d soft issues\n", ev.HardIssues, ev.SoftIssues)
+			case workflow.EventWorkflowDone:
+				fmt.Fprintf(output, "\n=== Workflow %q completed ===\n", ev.Message)
+			}
+
+		case event := <-messageEvents:
+			msg := event.Payload
+			if !activeSessions[msg.SessionID] {
+				continue
+			}
+			if msg.Role == message.Assistant && len(msg.Parts) > 0 {
+				content := msg.Content().String()
+				readBytes := messageReadBytes[msg.ID]
+				if len(content) > readBytes {
+					fmt.Fprint(output, content[readBytes:])
+					messageReadBytes[msg.ID] = len(content)
+				}
+			}
+
+		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
