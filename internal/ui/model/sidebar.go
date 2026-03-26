@@ -47,9 +47,16 @@ func (m *UI) modelInfo(width int) string {
 
 	var modelContext *common.ModelContextInfo
 	if model != nil && m.session != nil {
+		contextUsed := m.session.CompletionTokens + m.session.PromptTokens
+		cost := m.session.Cost
+		if m.engineRunning {
+			engineTokens, engineCost := m.engineTotals()
+			contextUsed += engineTokens
+			cost += engineCost
+		}
 		modelContext = &common.ModelContextInfo{
-			ContextUsed:  m.session.CompletionTokens + m.session.PromptTokens,
-			Cost:         m.session.Cost,
+			ContextUsed:  contextUsed,
+			Cost:         cost,
 			ModelContext: model.CatwalkCfg.ContextWindow,
 		}
 	}
@@ -203,8 +210,14 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 		blocks...,
 	)
 
+	engineSection := m.engineInfo(width)
+	engineHeight := 0
+	if engineSection != "" {
+		engineHeight = lipgloss.Height(engineSection) + 1 // +1 for blank separator line
+	}
+
 	_, remainingHeightArea := layout.SplitVertical(m.layout.sidebar, layout.Fixed(lipgloss.Height(sidebarHeader)))
-	remainingHeight := remainingHeightArea.Dy() - 10
+	remainingHeight := remainingHeightArea.Dy() - 10 - engineHeight
 	maxFiles, maxLSPs, maxMCPs := getDynamicHeightLimits(remainingHeight)
 
 	lspSection := m.lspInfo(width, maxLSPs, true)
@@ -212,7 +225,7 @@ func (m *UI) drawSidebar(scr uv.Screen, area uv.Rectangle) {
 	filesSection := m.filesInfo(m.com.Config().WorkingDir(), width, maxFiles, true)
 
 	sections := []string{sidebarHeader}
-	if engineSection := m.engineInfo(width); engineSection != "" {
+	if engineSection != "" {
 		sections = append(sections, engineSection, "")
 	}
 	sections = append(sections,

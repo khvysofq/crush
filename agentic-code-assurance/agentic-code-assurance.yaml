@@ -24,7 +24,7 @@ phases:
       7. 基于工程总有效代码行数 T 计算自适应复杂度阈值：
          地板阈值_高 = max(T*15%, 3000)，拆分评估阈值 = max(T*8%, 1500)，
          逐目录论证阈值 = max(T*25%, 8000)。
-      8. 使用 templates/engineering_metadata.md 模板生成报告。
+      8. 使用 agentic-code-assurance/1-code-cognition/templates/engineering_metadata.md 模板生成报告。
 
       所有数据均来自 shell 命令直接输出，不做任何模型解读。
     tools: [read, grep, ls, bash, glob]
@@ -35,17 +35,21 @@ phases:
     acceptance:
       - type: file_exists
         path: "docs/codearch/engineering_metadata.md"
-      - type: field_present
+      - type: content_judge
         file: "docs/codearch/engineering_metadata.md"
-        fields:
-          - "目录结构"
-          - "构建 Target"
-          - "代码行数"
-          - "命名空间"
-          - "文档清单"
-          - "测试目录"
-          - "复杂度阈值配置"
+        question: >
+          该文件是否包含以下全部七项信息：
+          1) 工程目录结构（前三层）
+          2) 构建目标（Target）列表
+          3) 各目录的代码行数统计
+          4) 命名空间声明列表
+          5) 已有文档清单
+          6) 测试目录结构与框架信息
+          7) 自适应复杂度阈值配置
+        threshold: 0.8
     max_attempts: 2
+    output_templates:
+      - "agentic-code-assurance/1-code-cognition/templates/engineering_metadata.md"
     references:
       - "agentic-code-assurance/1-code-cognition/methodology.md"
       - "agentic-code-assurance/1-code-cognition/templates/engineering_metadata.md"
@@ -61,7 +65,7 @@ phases:
       1. 基于 engineering_metadata 数据，从构建目标、目录结构、命名空间三个维度
          识别候选模块。对每个候选执行语义验证（内聚度、合并/拆分判断）。
       2. 为每个确认的模块在 docs/codearch/modules/ 下创建 L1 报告
-         （使用 templates/module-report-L1.md 模板），填写：名称、路径、代码指标、
+         （使用 agentic-code-assurance/1-code-cognition/templates/module-report-L1.md 模板），填写：名称、路径、代码指标、
          职责描述、依赖概览。留空复杂度评级和拆分说明。
       3. 更新总体报告模块索引。
 
@@ -101,14 +105,14 @@ phases:
         path: "docs/codearch/modules/"
         is_directory: true
         min_children: 3
-      - type: field_present
+      - type: content_judge
         file: "docs/codearch/modules/*.md"
-        fields:
-          - "复杂度评级"
-          - "维度 a"
-          - "维度 b"
-          - "维度 c"
-          - "维度 d"
+        question: >
+          该模块报告是否包含以下全部内容：
+          1) 明确的复杂度评级（低/中/高/极高）
+          2) 至少四个复杂度评估维度的结构化推理（如代码规模、依赖交互、并发、认知复杂度等）
+          3) 每个维度是否提供了具体的客观证据（如代码行数、依赖数量等数字）
+        threshold: 0.8
       - type: file_exists
         path: "docs/codearch/overall_report.md"
       - type: judge
@@ -118,6 +122,8 @@ phases:
           高复杂度模块是否都有拆分说明？评级是否存在系统性偷懒（大量模块被评为低/中）？
         threshold: 0.7
     max_attempts: 4
+    output_templates:
+      - "agentic-code-assurance/1-code-cognition/templates/module-report-L1.md"
     references:
       - "agentic-code-assurance/1-code-cognition/methodology.md"
       - "agentic-code-assurance/1-code-cognition/definitions/complexity_levels.md"
@@ -130,7 +136,7 @@ phases:
       为所有模块执行完整深度分析，将 L1 报告升级为 L2 报告，并验证工程编译与测试环境。
       此阶段对应 P4（深度分析）和 P5（编译门禁），是硬性门禁阶段。
 
-      详细参考 1-code-cognition/methodology.md「Section 3: 深度分析与编译门禁」。
+      详细参考 agentic-code-assurance/1-code-cognition/methodology.md「Section 3: 深度分析与编译门禁」。
 
       **P4 — L1→L2 深度分析**（每模块执行以下 10 项任务）：
       0. 运行拆分状态与评级完整性预检（安全网），若有 BLOCK 须返回模块迭代阶段。
@@ -165,22 +171,26 @@ phases:
         - "modules/"
         - "build_and_tests.md"
     acceptance:
-      - type: field_present
+      - type: content_judge
         file: "docs/codearch/modules/*.md"
-        fields:
-          - "报告层级: L2"
-          - "关键设计要点"
-          - "代码特征"
-          - "关键代码位置索引"
-          - "关键数据流路径"
+        question: >
+          该模块报告是否满足 L2 报告的要求：
+          1) 报告层级标注为 L2
+          2) 包含关键设计要点章节（入口函数、核心数据结构等）
+          3) 包含代码特征扫描章节（内存管理、并发模型、I/O 等）
+          4) 包含关键代码位置索引（含具体 file:line 引用）
+          5) 包含关键数据流路径分析（有起点、经过、终点）
+        threshold: 0.8
       - type: file_exists
         path: "docs/codearch/build_and_tests.md"
-      - type: field_present
+      - type: content_judge
         file: "docs/codearch/build_and_tests.md"
-        fields:
-          - "环境验证状态"
-          - "构建成功"
-          - "测试可运行"
+        question: >
+          该文件是否明确记录了以下三项信息：
+          1) 编译与测试环境的总体验证状态（通过/未通过）
+          2) 构建是否成功（含 exit code 或明确标记）
+          3) 测试是否可以执行且结果如何（含通过率或测试数量）
+        threshold: 0.8
       - type: command_succeeds
         command: "grep -q 'true' docs/codearch/build_and_tests.md"
         description: "编译门禁已通过（build_and_tests.md 含 true 标记）"
@@ -192,6 +202,9 @@ phases:
           是否存在未填写的 L2 必填章节？
         threshold: 0.7
     max_attempts: 3
+    output_templates:
+      - "agentic-code-assurance/1-code-cognition/templates/module-report-L2.md"
+      - "agentic-code-assurance/1-code-cognition/templates/build_and_tests.md"
     references:
       - "agentic-code-assurance/1-code-cognition/methodology.md"
       - "agentic-code-assurance/1-code-cognition/definitions/output_structure.md"
@@ -206,7 +219,7 @@ phases:
 
       具体执行步骤：
       1. 确保 overall_report.md 包含全部必填章节（工程概览、技术特征概览、
-         模块索引、构建与测试摘要、信息来源汇总），使用 templates/overall-report.md 模板。
+         模块索引、构建与测试摘要、信息来源汇总），使用 agentic-code-assurance/1-code-cognition/templates/overall-report.md 模板。
       2. 验证模块索引完整性：含状态列（叶子/已拆分）、↳ 缩进、Mermaid 依赖图、
          枢纽模块 [HUB] 标注、跨模块关系摘要。
       3. 引用校验：遍历 overall_report.md 中所有 modules/*.md 链接，
@@ -225,13 +238,15 @@ phases:
     acceptance:
       - type: file_exists
         path: "docs/codearch/overall_report.md"
-      - type: field_present
+      - type: content_judge
         file: "docs/codearch/overall_report.md"
-        fields:
-          - "工程概览"
-          - "模块索引"
-          - "模块依赖图"
-          - "技术特征"
+        question: >
+          该总体报告是否包含以下全部章节：
+          1) 工程概览（基本信息、技术栈）
+          2) 完整的模块索引（含状态列）
+          3) 模块依赖关系图（Mermaid 格式）
+          4) 技术特征统计概览
+        threshold: 0.8
       - type: references_valid
         file: "docs/codearch/overall_report.md"
         pattern: "modules/[^)]+\\.md"
@@ -243,6 +258,8 @@ phases:
           技术特征统计是否与模块报告一致？
         threshold: 0.7
     max_attempts: 2
+    output_templates:
+      - "agentic-code-assurance/1-code-cognition/templates/overall-report.md"
     references:
       - "agentic-code-assurance/1-code-cognition/methodology.md"
       - "agentic-code-assurance/1-code-cognition/definitions/output_structure.md"
@@ -264,26 +281,26 @@ phases:
       1. 仅加载 overall_report.md（最小上下文原则），理解工程概览、模块列表、
          技术特征统计。注意模块列表中的状态列：叶子可直接分析，已拆分须查看子模块。
       2. 根据模块复杂度与技术特征选择分析范围（优先高复杂度/高风险特征模块）。
-      3. 根据 definitions/risk_types.md 确定风险维度与优先级。
+      3. 根据 agentic-code-assurance/2-risk-assessment/definitions/risk_types.md 确定风险维度与优先级。
       4. 将选定范围写入 docs/risk_tasks/scope.md。
 
       **步骤 2 — 深度审查**：
       1. 按模块或风险维度分批，每批仅加载当前批对应的模块报告（最小上下文）。
       2. 根据模块复杂度确定审查深度：极高→L3逐路径追踪，高→L2关键路径追踪，
          中→L1模式扫描+抽样，低→L0模式扫描。
-      3. 加载 definitions/review_patterns.md 中对应的审查模式，沿数据流路径
+      3. 加载 agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md 中对应的审查模式，沿数据流路径
          追踪代码（而非仅 grep 关键词），验证所有权语义、并发安全。
       4. 对高复杂度模块间的交互边界执行跨模块审查：所有权转移、错误传播、
          线程上下文一致性、回调跨越模块边界场景。
-      5. 每条疑似 BUG 按 definitions/task_output_structure.md 记录所有必填字段：
+      5. 每条疑似 BUG 按 agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md 记录所有必填字段：
          位置(file:line)、简要描述、风险类型、影响等级、关联模块、审查模式编号、
          推理依据（追踪起点→路径→问题点）、已排除的保护机制、需验证的前提假设。
       6. 若模块报告信息不足导致推理受阻，在 knowledge_gap 字段记录缺失信息。
 
       **步骤 3 — 汇总与产出**：
       1. 合并去重所有任务条目。
-      2. 补全缺失的必填字段，风险类型取值与 risk_types.md 一致。
-      3. 使用 templates/task_list.md 模板输出最终任务列表。
+      2. 补全缺失的必填字段，风险类型取值与 agentic-code-assurance/2-risk-assessment/definitions/risk_types.md 一致。
+      3. 使用 agentic-code-assurance/2-risk-assessment/templates/task_list.md 模板输出最终任务列表。
       4. 按影响等级排序：Critical > High > Medium > Low。
 
       **迭代说明**：若分析范围较大，可在步骤 2 中分多批执行，每批聚焦不同的
@@ -306,15 +323,17 @@ phases:
         file: "docs/risk_tasks/task_list.md"
         pattern: "^### TASK-"
         count: 5
-      - type: field_present
+      - type: content_judge
         file: "docs/risk_tasks/task_list.md"
-        fields:
-          - "位置"
-          - "风险类型"
-          - "影响等级"
-          - "推理依据"
-          - "已排除的保护机制"
-          - "需验证的前提假设"
+        question: >
+          该任务列表中的条目是否包含以下全部必填字段：
+          1) 位置信息（含 file:line 引用）
+          2) 风险类型分类
+          3) 影响等级（Critical/High/Medium/Low）
+          4) 推理依据（含具体的追踪路径描述）
+          5) 已排除的保护机制说明
+          6) 需验证的前提假设
+        threshold: 0.8
       - type: judge
         question: >
           识别的风险是否有真实的代码证据支持（含 file:line 引用）？
@@ -338,7 +357,7 @@ phases:
       对任务列表中的疑似 BUG 执行验证→修复→回归的完整循环，
       产出结构化的修复日志。
 
-      详细参考 3-bug-remediation/methodology.md。
+      详细参考 agentic-code-assurance/3-bug-remediation/methodology.md。
 
       此阶段包含三个子步骤，在一次执行中完成：
 
@@ -368,7 +387,7 @@ phases:
          未复现 → 保留在 test/verification/。暂缓 → 保留并标注 DEFERRED。
       3. 汇总定稿 remediation_log.md：头部含范围、日期、最终回归结果、
          已修复/未复现/暂缓数量汇总。
-      4. 使用 templates/remediation_log.md 模板输出最终日志。
+      4. 使用 agentic-code-assurance/3-bug-remediation/templates/remediation_log.md 模板输出最终日志。
     depends_on: [risk_assessment]
     input_from:
       risk_assessment: "docs/risk_tasks/"
@@ -381,12 +400,14 @@ phases:
     acceptance:
       - type: file_exists
         path: "docs/remediation/remediation_log.md"
-      - type: field_present
+      - type: content_judge
         file: "docs/remediation/remediation_log.md"
-        fields:
-          - "验证结果"
-          - "验证测试路径"
-          - "测试归档状态"
+        question: >
+          该修复日志是否包含以下全部信息：
+          1) 每条任务的验证结果（已确认/未复现/暂缓）
+          2) 验证测试的路径或位置信息
+          3) 测试归档状态说明
+        threshold: 0.8
       - type: command_succeeds
         command: "grep -cE '已确认|未复现|暂缓' docs/remediation/remediation_log.md | xargs test 0 -lt"
         description: "remediation_log 含至少一条验证结果"

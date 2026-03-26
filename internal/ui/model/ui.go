@@ -140,6 +140,14 @@ type (
 	}
 )
 
+// engineSessionStat tracks token usage and cost for a single engine phase
+// session, updated from pubsub events.
+type engineSessionStat struct {
+	promptTokens     int64
+	completionTokens int64
+	cost             float64
+}
+
 // UI represents the main user interface model.
 type UI struct {
 	com          *common.Common
@@ -233,6 +241,10 @@ type UI struct {
 	enginePhaseStatus      string // "running", "passed", "failed", "validating", "retrying"
 	engineCompletedPhases  []string
 	engineFailedPhases     []string
+
+	// Per-session token/cost snapshots from engine phase sessions, keyed by
+	// session ID. Updated from pubsub events; aggregated for sidebar display.
+	engineSessionStats map[string]engineSessionStat
 
 	// forceCompactMode tracks whether compact mode is forced by user toggle
 	forceCompactMode bool
@@ -475,6 +487,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.enginePhaseMaxAttempts = 0
 		m.engineCompletedPhases = nil
 		m.engineFailedPhases = nil
+		m.engineSessionStats = nil
 		if msg.err != nil {
 			cmds = append(cmds, util.ReportError(msg.err))
 		} else {
@@ -570,6 +583,14 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.todoIsSpinning = true
 				cmds = append(cmds, m.todoSpinner.Tick)
 				m.updateLayoutAndSize()
+			}
+		}
+		// Track token/cost from engine phase sessions for sidebar display.
+		if m.engineRunning && m.engineSessionIDs[msg.Payload.ID] {
+			m.engineSessionStats[msg.Payload.ID] = engineSessionStat{
+				promptTokens:     msg.Payload.PromptTokens,
+				completionTokens: msg.Payload.CompletionTokens,
+				cost:             msg.Payload.Cost,
 			}
 		}
 	case pubsub.Event[message.Message]:
@@ -2872,6 +2893,7 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 		m.enginePhaseMaxAttempts = 0
 		m.engineCompletedPhases = nil
 		m.engineFailedPhases = nil
+		m.engineSessionStats = make(map[string]engineSessionStat)
 
 		events := make(chan workflow.EngineEvent, 16)
 		appEvents := m.com.App.Events()
@@ -2925,6 +2947,16 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 		})
 	}
 	return tea.Batch(cmds...)
+}
+
+// engineTotals returns the aggregated token usage and cost across all
+// tracked engine phase sessions.
+func (m *UI) engineTotals() (tokens int64, cost float64) {
+	for _, s := range m.engineSessionStats {
+		tokens += s.promptTokens + s.completionTokens
+		cost += s.cost
+	}
+	return tokens, cost
 }
 
 const cancelTimerDuration = 2 * time.Second

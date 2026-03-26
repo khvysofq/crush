@@ -139,15 +139,23 @@ func (m *UI) loadSessionFiles(sessionID string) ([]SessionFile, error) {
 }
 
 // handleFileEvent processes file change events and updates the session file
-// list with new or updated file information.
+// list with new or updated file information. In engine mode, file events
+// from engine phase sessions are also accepted so that the sidebar shows
+// all modified files across every phase.
 func (m *UI) handleFileEvent(file history.File) tea.Cmd {
-	if m.session == nil || file.SessionID != m.session.ID {
+	if m.session == nil {
+		return nil
+	}
+
+	isMainSession := file.SessionID == m.session.ID
+	isEngineSession := m.engineRunning && m.engineSessionIDs[file.SessionID]
+
+	if !isMainSession && !isEngineSession {
 		return nil
 	}
 
 	return func() tea.Msg {
-		sessionFiles, err := m.loadSessionFiles(m.session.ID)
-		// could not load session files
+		sessionFiles, err := m.loadAggregatedSessionFiles()
 		if err != nil {
 			return util.NewErrorMsg(err)
 		}
@@ -156,6 +164,64 @@ func (m *UI) handleFileEvent(file history.File) tea.Cmd {
 			sessionFiles: sessionFiles,
 		}
 	}
+}
+
+// loadAggregatedSessionFiles loads and merges files from the main session
+// and all active engine phase sessions into a single sorted list.
+func (m *UI) loadAggregatedSessionFiles() ([]SessionFile, error) {
+	sessionIDs := []string{m.session.ID}
+	for id := range m.engineSessionIDs {
+		sessionIDs = append(sessionIDs, id)
+	}
+
+	allFilesByPath := make(map[string][]history.File)
+	for _, sid := range sessionIDs {
+		files, err := m.com.App.History.ListBySession(context.Background(), sid)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range files {
+			allFilesByPath[f.Path] = append(allFilesByPath[f.Path], f)
+		}
+	}
+
+	sessionFiles := make([]SessionFile, 0, len(allFilesByPath))
+	for _, versions := range allFilesByPath {
+		if len(versions) == 0 {
+			continue
+		}
+
+		first := versions[0]
+		last := versions[0]
+		for _, v := range versions {
+			if v.Version < first.Version {
+				first = v
+			}
+			if v.Version > last.Version {
+				last = v
+			}
+		}
+
+		_, additions, deletions := diff.GenerateDiff(first.Content, last.Content, first.Path)
+
+		sessionFiles = append(sessionFiles, SessionFile{
+			FirstVersion:  first,
+			LatestVersion: last,
+			Additions:     additions,
+			Deletions:     deletions,
+		})
+	}
+
+	slices.SortFunc(sessionFiles, func(a, b SessionFile) int {
+		if a.LatestVersion.UpdatedAt > b.LatestVersion.UpdatedAt {
+			return -1
+		}
+		if a.LatestVersion.UpdatedAt < b.LatestVersion.UpdatedAt {
+			return 1
+		}
+		return 0
+	})
+	return sessionFiles, nil
 }
 
 // filesInfo renders the modified files section for the sidebar, showing files
