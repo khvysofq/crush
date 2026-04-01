@@ -1,8 +1,9 @@
 name: agentic-code-assurance
 description: >
-  C/C++ 工程端到端自动化 BUG 分析工作流。通过六个闭环阶段——工程元数据采集、
-  模块迭代识别与评级、深度分析与编译门禁、报告汇总、风险评估、BUG 确认与修复——
-  对目标工程进行系统化的代码认知、风险识别与缺陷修复。
+  C/C++ 工程端到端自动化 BUG 分析工作流。通过九个闭环阶段——工程元数据采集、
+  模块迭代识别与评级、深度分析与编译门禁、报告汇总、高复杂度风险评估、
+  中复杂度与跨模块风险评估、风险汇总、BUG 验证、BUG 修复——对目标工程进行
+  系统化的代码认知、分批风险识别与缺陷修复。
 
 phases:
   # ── Stage 1: 代码认知 ──────────────────────────────────────────────
@@ -121,7 +122,8 @@ phases:
           评级过程是否经过了 6 个维度的结构化推理（而非直接给出结论）？
           高复杂度模块是否都有拆分说明？评级是否存在系统性偷懒（大量模块被评为低/中）？
         threshold: 0.7
-    max_attempts: 4
+    max_attempts: 10
+    convergence_patience: 2
     output_templates:
       - "agentic-code-assurance/1-code-cognition/templates/module-report-L1.md"
     references:
@@ -171,6 +173,15 @@ phases:
         - "modules/"
         - "build_and_tests.md"
     acceptance:
+      - type: min_items
+        file: "docs/codearch/modules/*.md"
+        pattern: "\\|.*src/.*:\\d+"
+        count: 5
+        description: "每个 L2 模块报告至少包含 5 个 file:line 代码位置引用"
+        degrade_after: 3
+        degrade_question: >
+          L2 模块报告中是否包含足够的具体代码位置引用（file:line 格式）？
+          每个模块报告是否至少引用了 5 处源代码位置（不论精确格式）？
       - type: content_judge
         file: "docs/codearch/modules/*.md"
         question: >
@@ -178,9 +189,11 @@ phases:
           1) 报告层级标注为 L2
           2) 包含关键设计要点章节（入口函数、核心数据结构等）
           3) 包含代码特征扫描章节（内存管理、并发模型、I/O 等）
-          4) 包含关键代码位置索引（含具体 file:line 引用）
-          5) 包含关键数据流路径分析（有起点、经过、终点）
-        threshold: 0.8
+          4) 包含关键代码位置索引，且至少 5 个 file:line 引用指向模块自身的源文件
+          5) 包含关键数据流路径分析（有起点、经过、终点），至少 2 条具体路径
+          6) 复杂度评估的客观证据列包含具体数字（代码行数、函数数量、圈复杂度等），
+             而非「代码量中等偏大」等模糊表述
+        threshold: 0.9
       - type: file_exists
         path: "docs/codearch/build_and_tests.md"
       - type: content_judge
@@ -191,9 +204,13 @@ phases:
           2) 构建是否成功（含 exit code 或明确标记）
           3) 测试是否可以执行且结果如何（含通过率或测试数量）
         threshold: 0.8
-      - type: command_succeeds
-        command: "grep -q 'true' docs/codearch/build_and_tests.md"
-        description: "编译门禁已通过（build_and_tests.md 含 true 标记）"
+      - type: content_judge
+        file: "docs/codearch/build_and_tests.md"
+        question: >
+          该文件是否明确表示编译（构建）成功通过？
+          不要求特定措辞，只要语义上表达了"编译通过"即可
+          （如 true、PASS、成功、通过 等均可接受）。
+        threshold: 0.9
       - type: judge
         question: >
           L2 模块报告是否包含具体的代码位置引用（file:line）？
@@ -201,7 +218,8 @@ phases:
           代码特征扫描是否基于实际的 grep/shell 命令结果？
           是否存在未填写的 L2 必填章节？
         threshold: 0.7
-    max_attempts: 3
+    max_attempts: 8
+    convergence_patience: 2
     output_templates:
       - "agentic-code-assurance/1-code-cognition/templates/module-report-L2.md"
       - "agentic-code-assurance/1-code-cognition/templates/build_and_tests.md"
@@ -257,7 +275,8 @@ phases:
           抽查的 L2 报告是否均包含必填章节？
           技术特征统计是否与模块报告一致？
         threshold: 0.7
-    max_attempts: 2
+    max_attempts: 8
+    convergence_patience: 2
     output_templates:
       - "agentic-code-assurance/1-code-cognition/templates/overall-report.md"
     references:
@@ -266,48 +285,150 @@ phases:
       - "agentic-code-assurance/1-code-cognition/templates/overall-report.md"
       - "agentic-code-assurance/1-code-cognition/templates/module_index.md"
 
-  # ── Stage 2: 风险评估 ──────────────────────────────────────────────
+  # ── Stage 2: 风险评估（分批执行）─────────────────────────────────
 
-  - id: risk_assessment
+  - id: risk_high
     goal: >
-      基于代码认知阶段的完整知识库，对工程进行系统化的安全风险分析，
-      产出优先级排序的疑似 BUG 任务列表。
+      对极高/高复杂度的叶子模块执行 L3/L2 级别的深度风险分析。
 
       详细参考 agentic-code-assurance/2-risk-assessment/methodology.md。
 
-      此阶段包含三个子步骤，在一次执行中完成：
+      **目标模块**（从 overall_report.md 模块索引中选取所有复杂度为
+      「极高」或「高」的叶子模块）：
+      逐个加载每个目标模块的 L2 报告和 overall_report.md（最小上下文原则），
+      执行深度审查。
 
-      **步骤 1 — 范围与策略**：
-      1. 仅加载 overall_report.md（最小上下文原则），理解工程概览、模块列表、
-         技术特征统计。注意模块列表中的状态列：叶子可直接分析，已拆分须查看子模块。
-      2. 根据模块复杂度与技术特征选择分析范围（优先高复杂度/高风险特征模块）。
-      3. 根据 agentic-code-assurance/2-risk-assessment/definitions/risk_types.md 确定风险维度与优先级。
-      4. 将选定范围写入 docs/risk_tasks/scope.md。
-
-      **步骤 2 — 深度审查**：
-      1. 按模块或风险维度分批，每批仅加载当前批对应的模块报告（最小上下文）。
-      2. 根据模块复杂度确定审查深度：极高→L3逐路径追踪，高→L2关键路径追踪，
-         中→L1模式扫描+抽样，低→L0模式扫描。
-      3. 加载 agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md 中对应的审查模式，沿数据流路径
-         追踪代码（而非仅 grep 关键词），验证所有权语义、并发安全。
-      4. 对高复杂度模块间的交互边界执行跨模块审查：所有权转移、错误传播、
-         线程上下文一致性、回调跨越模块边界场景。
-      5. 每条疑似 BUG 按 agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md 记录所有必填字段：
+      **审查步骤**：
+      1. 根据模块复杂度确定审查深度：极高→L3 逐路径追踪，高→L2 关键路径追踪。
+      2. 加载 agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md 中对应的审查模式，
+         沿数据流路径追踪代码（而非仅 grep 关键词），验证所有权语义、并发安全。
+      3. 每条疑似 BUG 按 agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md 记录所有必填字段：
          位置(file:line)、简要描述、风险类型、影响等级、关联模块、审查模式编号、
          推理依据（追踪起点→路径→问题点）、已排除的保护机制、需验证的前提假设。
-      6. 若模块报告信息不足导致推理受阻，在 knowledge_gap 字段记录缺失信息。
+      4. 若模块报告信息不足导致推理受阻，在 knowledge_gap 字段记录缺失信息。
 
-      **步骤 3 — 汇总与产出**：
-      1. 合并去重所有任务条目。
-      2. 补全缺失的必填字段，风险类型取值与 agentic-code-assurance/2-risk-assessment/definitions/risk_types.md 一致。
-      3. 使用 agentic-code-assurance/2-risk-assessment/templates/task_list.md 模板输出最终任务列表。
-      4. 按影响等级排序：Critical > High > Medium > Low。
-
-      **迭代说明**：若分析范围较大，可在步骤 2 中分多批执行，每批聚焦不同的
-      模块子集或风险维度，逐步积累任务条目。确保最终产出覆盖所有选定范围。
+      **输出要求**：
+      为每个目标模块在 docs/risk_tasks/ 下创建独立的风险报告文件，
+      文件名为 <module_name>_risks.md（如 protocol_kafka_risks.md）。
+      每个文件按 agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md 格式记录该模块的所有疑似 BUG。
     depends_on: [assembly]
     input_from:
       assembly: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/risk_tasks/"
+      required_files:
+        - "*.md"
+    acceptance:
+      - type: min_items
+        file: "docs/risk_tasks/"
+        pattern: "^### TASK-"
+        count: 3
+        description: "docs/risk_tasks/ 下的风险报告中至少包含 3 条 TASK 条目"
+        degrade_after: 3
+        degrade_question: >
+          docs/risk_tasks/ 目录下的文件中是否包含至少 3 条结构化的风险任务条目？
+          不要求精确的 Markdown 标题格式，只要包含任务编号和描述即可。
+      - type: content_judge
+        file: "docs/risk_tasks/*.md"
+        question: >
+          该风险报告中的每条任务是否都包含以下全部必填字段：
+          1) 具体的 file:line 位置引用
+          2) 从起点到问题点的完整追踪路径（函数名→调用链→问题点），而非泛泛描述
+          3) 已排除的保护机制说明
+          4) 需验证的前提假设
+          5) 风险类型和影响等级
+        threshold: 0.85
+      - type: judge
+        question: >
+          识别的风险是否有真实的代码证据支持（含 file:line 引用）？
+          是否按 L3/L2 审查深度对高复杂度模块进行了路径追踪（而非仅关键词扫描）？
+          是否覆盖了多个风险维度（I/O、内存管理、并发等），而非集中在单一维度？
+          是否存在明显虚构的风险条目？
+        threshold: 0.7
+    max_attempts: 6
+    convergence_patience: 2
+    references:
+      - "agentic-code-assurance/2-risk-assessment/methodology.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/risk_types.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md"
+
+  - id: risk_medium
+    goal: >
+      对中复杂度模块执行 L1 模式扫描+抽样风险分析，并执行跨模块交互审查。
+
+      详细参考 agentic-code-assurance/2-risk-assessment/methodology.md。
+
+      **目标模块**（从 overall_report.md 模块索引中选取所有复杂度为「中」的
+      叶子模块）：
+      逐个加载每个目标模块的 L2 报告和 overall_report.md（最小上下文原则）。
+
+      **模块审查步骤**：
+      1. 审查深度：中→L1 模式扫描+抽样。
+      2. 加载 agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md 中对应的审查模式，
+         对关键代码路径进行抽样审查。
+      3. 每条疑似 BUG 按 agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md 记录所有必填字段。
+      4. 为每个目标模块在 docs/risk_tasks/ 下创建独立的风险报告文件。
+
+      **跨模块交互审查**：
+      1. 重点审查高复杂度模块与其他模块的交互边界：
+         所有权转移、错误传播、线程上下文一致性、回调跨越模块边界。
+      2. 参考 overall_report.md 中的模块依赖图确定审查范围。
+      3. 将跨模块风险写入 docs/risk_tasks/cross_module_risks.md。
+    depends_on: [assembly]
+    input_from:
+      assembly: "docs/codearch/"
+    tools: [read, grep, ls, bash, glob]
+    output:
+      directory: "docs/risk_tasks/"
+      required_files:
+        - "cross_module_risks.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/risk_tasks/cross_module_risks.md"
+        degrade_after: 3
+        degrade_question: >
+          docs/risk_tasks/ 目录下是否存在包含跨模块交互风险分析内容的文件？
+          文件名可能不完全匹配 cross_module_risks.md，但内容应涵盖跨模块风险。
+      - type: content_judge
+        file: "docs/risk_tasks/*.md"
+        question: >
+          是否存在关于跨模块交互的风险分析报告，包含至少 2 条跨模块风险，
+          每条包含具体的调用链、所有权转移说明和 file:line 引用？
+        threshold: 0.8
+      - type: content_judge
+        file: "docs/risk_tasks/*.md"
+        question: >
+          该风险报告中的每条任务是否都包含以下必填字段：
+          1) 具体的 file:line 位置引用
+          2) 追踪路径描述
+          3) 风险类型和影响等级
+        threshold: 0.8
+    max_attempts: 6
+    convergence_patience: 2
+    references:
+      - "agentic-code-assurance/2-risk-assessment/methodology.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/risk_types.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md"
+
+  - id: risk_aggregate
+    goal: >
+      合并所有模块的风险报告为统一的任务列表。
+
+      具体执行步骤：
+      1. 读取 docs/risk_tasks/ 下所有 *_risks.md 文件（包括 cross_module_risks.md）。
+      2. 合并所有任务条目，去除重复。
+      3. 统一编号（TASK-001, TASK-002, ...）。
+      4. 按影响等级排序：Critical > High > Medium > Low。
+      5. 补全缺失的必填字段，风险类型取值与 agentic-code-assurance/2-risk-assessment/definitions/risk_types.md 一致。
+      6. 使用 agentic-code-assurance/2-risk-assessment/templates/task_list.md 模板输出最终任务列表。
+      7. 生成 scope.md 记录分析范围（已分析的模块列表、审查深度、风险维度）。
+    depends_on: [risk_high, risk_medium]
+    input_from:
+      risk_high: "docs/risk_tasks/"
+      risk_medium: "docs/risk_tasks/"
     tools: [read, grep, ls, bash, glob]
     output:
       directory: "docs/risk_tasks/"
@@ -317,12 +438,24 @@ phases:
     acceptance:
       - type: file_exists
         path: "docs/risk_tasks/task_list.md"
+        degrade_after: 3
+        degrade_question: >
+          docs/risk_tasks/ 目录下是否存在包含汇总任务列表的文件？
+          文件名可能不完全是 task_list.md，但内容应包含编号的任务条目。
       - type: file_exists
         path: "docs/risk_tasks/scope.md"
+        degrade_after: 3
+        degrade_question: >
+          docs/risk_tasks/ 目录下是否存在描述分析范围的文件？
+          不要求文件名精确匹配 scope.md，但内容应描述已分析的模块范围。
       - type: min_items
         file: "docs/risk_tasks/task_list.md"
         pattern: "^### TASK-"
         count: 5
+        degrade_after: 3
+        degrade_question: >
+          任务列表文件中是否包含至少 5 条结构化的任务条目？
+          不要求精确的 "### TASK-" 格式，只要包含编号和描述的任务即可。
       - type: content_judge
         file: "docs/risk_tasks/task_list.md"
         question: >
@@ -334,43 +467,103 @@ phases:
           5) 已排除的保护机制说明
           6) 需验证的前提假设
         threshold: 0.8
-      - type: judge
-        question: >
-          识别的风险是否有真实的代码证据支持（含 file:line 引用）？
-          推理依据是否包含具体的追踪路径（从哪个函数开始、经过哪些调用、
-          在哪一步发现问题），而非泛泛描述？
-          是否按审查深度等级对高复杂度模块进行了路径追踪（而非仅关键词扫描）？
-          是否存在明显虚构的风险条目？
-        threshold: 0.7
     max_attempts: 3
+    convergence_patience: 2
     references:
-      - "agentic-code-assurance/2-risk-assessment/methodology.md"
       - "agentic-code-assurance/2-risk-assessment/definitions/risk_types.md"
-      - "agentic-code-assurance/2-risk-assessment/definitions/review_patterns.md"
       - "agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md"
       - "agentic-code-assurance/2-risk-assessment/templates/task_list.md"
 
-  # ── Stage 3: BUG 修复 ──────────────────────────────────────────────
+  # ── Stage 3: BUG 验证与修复（分离执行）───────────────────────────
 
-  - id: bug_remediation
+  - id: bug_verification
     goal: >
-      对任务列表中的疑似 BUG 执行验证→修复→回归的完整循环，
-      产出结构化的修复日志。
+      对 task_list.md 中的每条疑似 BUG 执行验证，产出验证结果。
+      本阶段只做验证，不做任何代码修复。
 
       详细参考 agentic-code-assurance/3-bug-remediation/methodology.md。
 
-      此阶段包含三个子步骤，在一次执行中完成：
-
-      **步骤 1 — 验证存在性**：
-      对 task_list.md 中的每条任务（按影响等级从高到低排序）：
+      **对每条任务**（按影响等级从高到低排序）：
       1. 根据「位置」定位代码，根据「关联模块」按需加载模块报告。
       2. 阅读「推理依据」理解阶段二的分析路径，阅读「已排除的保护机制」
          避免重复检查已排除的内容。
       3. 根据「需验证的前提假设」「建议验证方式」「复现思路」设计最小验证测试。
       4. 测试遵循工程现有测试框架约定，放入 test/verification/ 目录。
       5. 编译并运行测试，判定：已确认（触发 BUG）/ 未复现 / 暂缓（结构性无法测试）。
-      6. 将结果写入 docs/remediation/remediation_log.md。
-      7. 若验证过程中发现模块报告信息不足，在 knowledge_gap 字段记录。
+      6. 若验证过程中发现模块报告信息不足，在 knowledge_gap 字段记录。
+
+      **关于 static 函数的测试技巧**：
+      如果目标函数为 static（仅在 .c 文件内可见），可以采用以下方法：
+      - 方法一：在测试文件中使用 #include "source.c" 直接包含源文件，
+        这样 static 函数在测试文件中可见。
+      - 方法二：使用条件编译，在源文件中用 #ifdef UNIT_TEST 包裹
+        去除 static 关键字的声明。
+      不要因为函数是 static 就标记为「暂缓」。
+
+      **重要约束：task_list.md 中的每条任务都必须有验证结果，不允许跳过。**
+
+      **输出要求**：
+      将所有验证结果写入 docs/remediation/verification_results.md，
+      格式为：每个任务一个小节，包含任务编号、验证方法、测试代码路径、
+      运行结果、最终判定（已确认/未复现/暂缓）。
+    depends_on: [risk_aggregate]
+    input_from:
+      risk_aggregate: "docs/risk_tasks/"
+      assembly: "docs/codearch/build_and_tests.md"
+    tools: [read, grep, ls, bash, edit, write, glob]
+    output:
+      directory: "docs/remediation/"
+      required_files:
+        - "verification_results.md"
+    acceptance:
+      - type: file_exists
+        path: "docs/remediation/verification_results.md"
+        degrade_after: 3
+        degrade_question: >
+          docs/remediation/ 目录下是否存在包含验证结果的文件？
+          不要求文件名精确匹配，但内容应包含每条任务的验证判定。
+      - type: command_succeeds
+        command: >
+          task_count=$(grep -cE '^### TASK-' docs/risk_tasks/task_list.md);
+          result_count=$(grep -cE '已确认|未复现|暂缓' docs/remediation/verification_results.md);
+          test "$result_count" -ge "$task_count"
+        description: "验证结果数量 >= 任务列表中的任务数量（不允许跳过任何任务）"
+        degrade_after: 3
+        degrade_question: >
+          验证结果文件中是否为任务列表中的每一条任务都提供了验证判定？
+          判定结果可以是已确认、未复现、暂缓等，不要求精确的中文措辞，
+          但每条任务都必须有结论。是否存在被跳过的任务？
+      - type: content_judge
+        file: "docs/remediation/verification_results.md"
+        question: >
+          每条任务的验证结果是否包含：
+          1) 具体的验证方法描述（不是泛泛的"编写测试"）
+          2) 验证测试代码的路径或内联代码
+          3) 编译和运行的输出结果
+          4) 明确的判定（已确认/未复现/暂缓）及判定理由
+        threshold: 0.85
+      - type: judge
+        question: >
+          验证测试是否针对「需验证的前提假设」设计（而非泛泛的功能测试）？
+          对于 static 函数，是否尝试了 #include "source.c" 等技巧而非直接暂缓？
+          每条任务是否都有实质性的验证过程记录？
+        threshold: 0.7
+    max_attempts: 8
+    convergence_patience: 2
+    references:
+      - "agentic-code-assurance/3-bug-remediation/methodology.md"
+      - "agentic-code-assurance/3-bug-remediation/definitions/remediation_output_structure.md"
+      - "agentic-code-assurance/2-risk-assessment/definitions/task_output_structure.md"
+
+  - id: bug_fix
+    goal: >
+      对验证阶段已确认的 BUG 执行修复→回归的完整循环，产出修复日志。
+
+      详细参考 agentic-code-assurance/3-bug-remediation/methodology.md。
+
+      **步骤 1 — 加载验证结果**：
+      读取 docs/remediation/verification_results.md，仅处理判定为「已确认」的任务。
+      对于「未复现」和「暂缓」的任务，在修复日志中注明跳过原因即可。
 
       **步骤 2 — 实施修复**：
       对每条已确认任务执行修复-验证循环：
@@ -378,8 +571,6 @@ phases:
       b. 运行该任务的验证测试 → 修复后应 PASS。
       c. 运行全量回归测试 → 无新增失败。
       d. 若失败则迭代调整修复方案。
-      e. 更新 remediation_log（修复描述、前后测试结果、变更文件列表）。
-      若无已确认任务，在 log 中注明即可。
 
       **步骤 3 — 回归与归档**：
       1. 运行最终全量回归测试。
@@ -388,9 +579,10 @@ phases:
       3. 汇总定稿 remediation_log.md：头部含范围、日期、最终回归结果、
          已修复/未复现/暂缓数量汇总。
       4. 使用 agentic-code-assurance/3-bug-remediation/templates/remediation_log.md 模板输出最终日志。
-    depends_on: [risk_assessment]
+    depends_on: [bug_verification]
     input_from:
-      risk_assessment: "docs/risk_tasks/"
+      bug_verification: "docs/remediation/verification_results.md"
+      risk_aggregate: "docs/risk_tasks/"
       assembly: "docs/codearch/build_and_tests.md"
     tools: [read, grep, ls, bash, edit, write, glob]
     output:
@@ -400,24 +592,34 @@ phases:
     acceptance:
       - type: file_exists
         path: "docs/remediation/remediation_log.md"
+        degrade_after: 3
+        degrade_question: >
+          docs/remediation/ 目录下是否存在包含修复日志的文件？
+          不要求文件名精确匹配，但内容应包含任务的修复记录。
       - type: content_judge
         file: "docs/remediation/remediation_log.md"
         question: >
           该修复日志是否包含以下全部信息：
-          1) 每条任务的验证结果（已确认/未复现/暂缓）
-          2) 验证测试的路径或位置信息
-          3) 测试归档状态说明
+          1) 每条已确认任务的修复描述和变更文件列表
+          2) 修复前后的测试对比结果
+          3) 全量回归测试结果
+          4) 头部汇总（已修复/未复现/暂缓数量）
         threshold: 0.8
-      - type: command_succeeds
-        command: "grep -cE '已确认|未复现|暂缓' docs/remediation/remediation_log.md | xargs test 0 -lt"
-        description: "remediation_log 含至少一条验证结果"
+      - type: content_judge
+        file: "docs/remediation/remediation_log.md"
+        question: >
+          该修复日志是否包含至少一条任务的处理结果？
+          结果可以是已确认、已修复、未复现、暂缓、confirmed、deferred 等，
+          不要求精确的中文措辞，但必须有明确的判定。
+        threshold: 0.9
       - type: judge
         question: >
-          验证测试是否针对「需验证的前提假设」设计（而非泛泛的功能测试）？
-          已确认的 BUG 修复后是否有回归测试通过的证据？
+          已确认的 BUG 修复后是否有验证测试通过和回归测试通过的证据？
           remediation_log 是否包含完整的修复前后对比信息？
+          修复方案是否合理（不是简单注释掉代码或添加无意义的检查）？
         threshold: 0.7
-    max_attempts: 3
+    max_attempts: 8
+    convergence_patience: 2
     references:
       - "agentic-code-assurance/3-bug-remediation/methodology.md"
       - "agentic-code-assurance/3-bug-remediation/definitions/remediation_output_structure.md"

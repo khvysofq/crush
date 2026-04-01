@@ -244,6 +244,9 @@ func (c *coordinator) Run(ctx context.Context, sessionID string, prompt string, 
 		call.WorkflowMode = true
 		call.WorkflowContinuationCount = 0
 	}
+	if useEngine {
+		call.SkipTitleGeneration = true
+	}
 	if opts != nil && opts.EndTurnMaxCont > 0 {
 		call.EndTurnMaxCont = opts.EndTurnMaxCont
 	}

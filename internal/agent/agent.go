@@ -95,6 +95,11 @@ type SessionAgentCall struct {
 	// workflow engine) is responsible for deciding whether to retry
 	// via its own validation-feedback loop.
 	SkipContinuation bool
+
+	// SkipTitleGeneration disables async session title generation.
+	// Used by the workflow engine where sessions are ephemeral and
+	// titles would waste an LLM call and API quota.
+	SkipTitleGeneration bool
 }
 
 type SessionAgent interface {
@@ -265,8 +270,8 @@ func (a *sessionAgent) runOnce(ctx context.Context, call SessionAgentCall) (*fan
 	}
 
 	var wg sync.WaitGroup
-	// Generate title if first message.
-	if len(msgs) == 0 {
+	// Generate title if first message (skip for engine sessions).
+	if len(msgs) == 0 && !call.SkipTitleGeneration {
 		titleCtx, titleCancel := context.WithTimeout(ctx, 2*time.Minute)
 		wg.Go(func() {
 			defer titleCancel()
